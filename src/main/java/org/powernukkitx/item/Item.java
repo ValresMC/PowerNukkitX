@@ -259,7 +259,7 @@ public abstract class Item implements Cloneable, ItemID {
 
     private ItemDefinition resolveDefinition(@Nullable ItemDefinition definition) {
         ItemDefinition resolved = definition == null ? DEFAULT_DEFINITION : definition;
-        if (this instanceof CustomItem && !(resolved instanceof CustomItemDefinition)) {
+        if (!(resolved instanceof CustomItemDefinition)) {
             CustomItemDefinition custom = ItemRegistry.getCustomItemDefinitionByIdStatic(this.id);
             if (custom != null) {
                 return custom;
@@ -2618,12 +2618,15 @@ public abstract class Item implements Cloneable, ItemID {
         return null;
     }
 
+    /**
+     * Looks up this identifier's registered custom components, including definitions
+     * registered by external item libraries. Returns null before registration or for vanilla items.
+     *
+     * @return registered custom definition, or null if none exists
+     */
     @Nullable
     public CustomItemDefinition getCustomDefinition() {
-        if (this instanceof CustomItem customItem) {
-            return ItemRegistry.getCustomItemDefinitionByIdStatic(((Item) customItem).getId());
-        }
-        return null;
+        return ItemRegistry.getCustomItemDefinitionByIdStatic(this.getId());
     }
 
     public ItemData toNetwork() {
