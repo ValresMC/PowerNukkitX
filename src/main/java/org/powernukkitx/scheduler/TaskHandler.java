@@ -1,6 +1,7 @@
 package org.powernukkitx.scheduler;
 
 import org.powernukkitx.plugin.Plugin;
+import org.powernukkitx.profiler.PulseProfiler;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -13,6 +14,7 @@ public class TaskHandler {
 
     private final Plugin plugin;
     private final Runnable task;
+    private final PulseProfiler.Probe pulseProbe;
 
     private int delay;
     private int period;
@@ -27,6 +29,11 @@ public class TaskHandler {
         this.plugin = plugin;
         this.task = task;
         this.taskId = taskId;
+        this.pulseProbe = PulseProfiler.probe("task", plugin == null ? "(unattributed)" : plugin.getName(),
+                task.getClass().getName() + " #" + taskId, asynchronous);
+        if (task instanceof AsyncTask asyncTask) {
+            asyncTask.setPulsePlugin(plugin);
+        }
     }
 
     public boolean isCancelled() {
@@ -85,11 +92,23 @@ public class TaskHandler {
     }
 
     public void run(int currentTick) {
+        long pulseToken = pulseProbe.begin();
         try {
             setLastRunTick(currentTick);
             getTask().run();
         } catch (RuntimeException ex) {
             log.error("Exception while invoking run", ex);
+        } finally {
+            pulseProbe.end(pulseToken);
+        }
+    }
+
+    void runAsync() {
+        long pulseToken = pulseProbe.begin();
+        try {
+            task.run();
+        } finally {
+            pulseProbe.end(pulseToken);
         }
     }
 

@@ -848,6 +848,11 @@ public class InventoryTransactionHandler
                     return;
                 }
 
+                if (!player.getServer().getSettings().miscSettings().overrideServerAuthBlockBreaking()) {
+                    playerHandle.onBlockBreakPrediction(blockVector, face);
+                    return;
+                }
+
                 player.resetInventory();
 
                 Item item = player.getInventory()

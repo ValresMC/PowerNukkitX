@@ -20,6 +20,7 @@ import org.powernukkitx.utils.DummyBossBar;
 import org.cloudburstmc.protocol.bedrock.data.PlayerBlockActionData;
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket;
 
+import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.google.common.collect.BiMap;
@@ -392,6 +393,28 @@ public final class PlayerHandle {
 
     public void onBlockBreakComplete(BlockVector3 blockPos, BlockFace face) {
         player.onBlockBreakComplete(blockPos, face);
+    }
+
+    /**
+     * Processes a client mining prediction on the player's owning tick thread.
+     *
+     * @param blockPos predicted target
+     * @param face targeted face
+     */
+    @ApiStatus.Internal
+    public void onBlockBreakPrediction(@NotNull BlockVector3 blockPos, @NotNull BlockFace face) {
+        player.onBlockBreakPrediction(blockPos, face);
+    }
+
+    /**
+     * Processes a block action, deferring actions following a prediction until the next mining tick.
+     * Call on the player's owning tick thread.
+     *
+     * @param action decoded client action
+     */
+    @ApiStatus.Internal
+    public void onBlockBreakAction(@NotNull PlayerBlockActionData action) {
+        player.onBlockBreakAction(action);
     }
 
     public boolean getShowingCredits() {

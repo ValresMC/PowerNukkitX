@@ -22,7 +22,6 @@ import org.powernukkitx.utils.MinecraftNamespaceComparator;
 import org.powernukkitx.utils.Utils;
 import com.google.common.collect.Collections2;
 import com.google.gson.Gson;
-import com.google.gson.internal.LinkedTreeMap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.util.collection.CharObjectHashMap;
@@ -133,9 +132,25 @@ public class RecipeRegistry implements IRegistry<String, Recipe, Recipe> {
         return result;
     }
 
+    /**
+     * Walks the registered shaped recipes directly rather than through
+     * {@link #getShapedRecipeMap()}, which copies every shaped recipe into a fresh {@code HashSet}
+     * on each call - tens of kilobytes per lookup, on a path a crafter runs while it is active.
+     */
     public ShapedRecipe findShapedRecipe(Input input) {
-        Optional<ShapedRecipe> recipe = getShapedRecipeMap().stream().filter(r -> r.match(input)).findFirst();
-        return recipe.orElse(null);
+        Int2ObjectArrayMap<Set<Recipe>> shaped = recipeMaps.get(RecipeType.SHAPED);
+        if (shaped == null) {
+            return null;
+        }
+        for (Set<Recipe> bucket : shaped.values()) {
+            for (Recipe recipe : bucket) {
+                ShapedRecipe shapedRecipe = (ShapedRecipe) recipe;
+                if (shapedRecipe.match(input)) {
+                    return shapedRecipe;
+                }
+            }
+        }
+        return null;
     }
 
     public Set<FurnaceRecipe> getFurnaceRecipeMap() {
@@ -989,7 +1004,7 @@ public class RecipeRegistry implements IRegistry<String, Recipe, Recipe> {
 
                             Map<Character, ItemDescriptor> ingredients = new CharObjectHashMap<>();
 
-                            LinkedTreeMap<String, Object> inputs = (LinkedTreeMap<String, Object>) recipe.get("input");
+                            Map<String, Object> inputs = (Map<String, Object>) recipe.get("input");
 
                             for (Map.Entry<String, Object> inputData : inputs.entrySet()) {
                                 char patternKey = inputData.getKey().charAt(0);

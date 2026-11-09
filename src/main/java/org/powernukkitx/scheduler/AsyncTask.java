@@ -2,6 +2,8 @@ package org.powernukkitx.scheduler;
 
 import org.powernukkitx.Server;
 import org.powernukkitx.utils.ThreadStore;
+import org.powernukkitx.plugin.Plugin;
+import org.powernukkitx.profiler.PulseProfiler;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.Queue;
@@ -18,6 +20,12 @@ public abstract class AsyncTask implements Runnable {
     private Object result;
     private int taskId;
     private boolean finished = false;
+    private PulseProfiler.Probe pulseCompletion;
+
+    void setPulsePlugin(Plugin plugin) {
+        pulseCompletion = PulseProfiler.probe("task-completion", plugin == null ? "(unattributed)" : plugin.getName(),
+                getClass().getName() + "#onCompletion", false);
+    }
 
     @Override
     public void run() {
@@ -80,10 +88,16 @@ public abstract class AsyncTask implements Runnable {
     public static void collectTask() {
         AsyncTask task;
         while ((task = FINISHED_LIST.poll()) != null) {
+            PulseProfiler.Probe probe = task.pulseCompletion;
+            long pulseToken = probe == null ? 0 : probe.begin();
             try {
                 task.onCompletion(Server.getInstance());
             } catch (Exception e) {
                 log.error("Exception while async task {} invoking onCompletion", task.getTaskId(), e);
+            } finally {
+                if (probe != null) {
+                    probe.end(pulseToken);
+                }
             }
         }
     }

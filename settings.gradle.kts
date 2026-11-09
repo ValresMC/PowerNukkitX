@@ -20,7 +20,11 @@ plugins {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {
-        mavenLocal()
+        mavenLocal {
+            content {
+                excludeGroup("org.powernukkitx.protocol")
+            }
+        }
         mavenCentral()
         maven("https://repo.maven.apache.org/maven2/")
         maven("https://repo.powernukkitx.org/releases")

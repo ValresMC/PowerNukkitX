@@ -1,24 +1,28 @@
 package org.powernukkitx.camera;
 
 import com.google.common.base.Preconditions;
-import org.cloudburstmc.protocol.bedrock.data.camera.EasingType;
+import org.cloudburstmc.protocol.bedrock.data.camera.EasingFunction;
 import org.powernukkitx.math.Vector3;
 
 /**
  * Defines camera rotation at a specific animation time.
  *
+ * @param timeSeconds finite, non-negative time within the animation
+ * @param rotation finite rotation coordinates
+ * @param easing non-null interpolation function
+ *
  * @author Curse
  */
-public record CameraRotationKeyFrame(float timeSeconds, Vector3 rotation, EasingType easing) {
+public record CameraRotationKeyFrame(float timeSeconds, Vector3 rotation, EasingFunction easing) {
     public CameraRotationKeyFrame(float timeSeconds, Vector3 rotation) {
-        this(timeSeconds, rotation, EasingType.LINEAR);
+        this(timeSeconds, rotation, EasingFunction.LINEAR);
     }
 
     public CameraRotationKeyFrame(float timeSeconds, float x, float y, float z) {
         this(
             timeSeconds,
             new Vector3(x, y, z),
-            EasingType.LINEAR
+            EasingFunction.LINEAR
         );
     }
 

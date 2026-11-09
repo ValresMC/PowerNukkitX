@@ -10,7 +10,6 @@ import org.powernukkitx.entity.item.EntityBoat;
 import org.powernukkitx.event.player.*;
 import org.powernukkitx.level.Location;
 import org.powernukkitx.math.BlockFace;
-import org.powernukkitx.math.BlockVector3;
 import org.powernukkitx.math.Vector2f;
 import org.powernukkitx.math.Vector3;
 import org.powernukkitx.math.Vector3f;
@@ -18,7 +17,6 @@ import org.powernukkitx.network.process.PacketHandler;
 import org.powernukkitx.network.process.PacketHandlerRegistry;
 import org.powernukkitx.network.process.PlayerSessionHolder;
 import lombok.extern.slf4j.Slf4j;
-import org.cloudburstmc.math.vector.Vector3i;
 import org.cloudburstmc.protocol.bedrock.data.PlayerActionType;
 import org.cloudburstmc.protocol.bedrock.data.PlayerAuthInputData;
 import org.cloudburstmc.protocol.bedrock.data.PlayerBlockActionData;
@@ -239,38 +237,7 @@ public class PlayerAuthInputHandler implements PacketHandler<PlayerAuthInputPack
                     }
                     continue;
                 }
-                Vector3i blockPos = action.getBlockPosition();
-                BlockFace blockFace = BlockFace.fromIndex(action.getFacing());
-                PlayerBlockActionData lastAction = playerHandle.getLastBlockAction();
-                BlockVector3 lastBreakPos = lastAction == null ? null : BlockVector3.fromNetwork(lastAction.getBlockPosition());
-                boolean blockPositionChanged = lastBreakPos != null
-                        && (lastBreakPos.getX() != blockPos.getX() || lastBreakPos.getY() != blockPos.getY() || lastBreakPos.getZ() != blockPos.getZ());
-                if (blockPositionChanged) {
-                    //When a block is broken instantaneous, the client sometimes just sends a START_DESTROY_BLOCK, but never completes or aborts it. On the client side, the block is also broken.
-                    double breakTime = player.getLevel().getBlock(lastBreakPos.asVector3()).calculateBreakTime(player.getInventory().getItemInMainHand(), player);
-                    boolean canCompleteBreak = Long.sum(player.lastBreak, (long) (breakTime * 1000)) <= System.currentTimeMillis() + 50;
-                    if (canCompleteBreak && player.isBreakingBlock()
-                            && lastAction.getPlayerActionType() == PlayerActionType.START_DESTROY_BLOCK) {
-                        player.onBlockBreakComplete(lastBreakPos, BlockFace.fromIndex(lastAction.getFacing()));
-                    } else {
-                        playerHandle.onBlockBreakAbort(lastBreakPos.asVector3());
-                    }
-                }
-
-                boolean continueAfterPrediction = lastAction != null
-                        && lastAction.getPlayerActionType() == PlayerActionType.PREDICT_DESTROY_BLOCK;
-                if (action.getPlayerActionType() == PlayerActionType.CONTINUE_DESTROY_BLOCK
-                        && (blockPositionChanged || continueAfterPrediction)) {
-                    playerHandle.onBlockBreakStart(Vector3.fromNetwork(blockPos.toFloat()), blockFace);
-                }
-
-                switch (action.getPlayerActionType()) {
-                    case START_DESTROY_BLOCK -> playerHandle.onBlockBreakStart(Vector3.fromNetwork(blockPos.toFloat()), blockFace);
-                    case ABORT_DESTROY_BLOCK -> playerHandle.onBlockBreakAbort(Vector3.fromNetwork(blockPos.toFloat()));
-                    case PREDICT_DESTROY_BLOCK -> playerHandle.onBlockBreakComplete(BlockVector3.fromNetwork(blockPos), blockFace);
-
-                }
-                player.setLastBlockAction(action);
+                playerHandle.onBlockBreakAction(action);
             }
         }
 

@@ -27,11 +27,14 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.cloudburstmc.netty.channel.nethernet.NetherNetChannelFactory;
 import org.cloudburstmc.netty.channel.nethernet.config.NetherChannelOption;
-import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetHTTPSignaling;
-import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetServerSignaling.PongData;
+import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetHTTPServerSignaling;
+import org.cloudburstmc.netty.channel.nethernet.signaling.IceServerInfo;
+import org.cloudburstmc.netty.channel.nethernet.signaling.JoinRefusal;
+import org.cloudburstmc.netty.channel.nethernet.signaling.PongData;
 import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetSignaling;
+import org.cloudburstmc.netty.util.nethernet.IpRangeSet;
 import org.cloudburstmc.netty.util.nethernet.NetherNetLogging;
-import org.cloudburstmc.netty.util.nethernet.ServerIdentity;
+import org.cloudburstmc.netty.util.nethernet.OperatorIdentity;
 import org.cloudburstmc.netty.util.nethernet.TokenTrust;
 import org.cloudburstmc.netty.util.nethernet.TrustedProxies;
 import org.cloudburstmc.netty.channel.raknet.RakChannelFactory;
@@ -42,6 +45,7 @@ import org.cloudburstmc.protocol.bedrock.BedrockPeer;
 import org.cloudburstmc.protocol.bedrock.BedrockPong;
 import org.cloudburstmc.protocol.bedrock.BedrockServerSession;
 import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec;
+import org.cloudburstmc.protocol.bedrock.netty.codec.batch.BedrockBatchEncoder;
 import org.cloudburstmc.protocol.bedrock.netty.codec.packet.BedrockPacketCodec;
 import org.cloudburstmc.protocol.bedrock.netty.codec.packet.BedrockPacketCodec_v3;
 import org.cloudburstmc.protocol.bedrock.netty.initializer.BedrockServerInitializer;
@@ -52,6 +56,7 @@ import org.powernukkitx.config.category.NetworkSettings;
 import org.powernukkitx.config.category.network.NetherNetSettings;
 import org.powernukkitx.config.category.network.RakNetSettings;
 import org.powernukkitx.event.server.ServerBotnetAttackEvent;
+import org.powernukkitx.network.nethernet.GameOutcomeReporter;
 import org.powernukkitx.network.nethernet.NetherNetProvider;
 import org.powernukkitx.network.nethernet.NetherNetServerInitializer;
 import org.powernukkitx.network.nethernet.SignalingService;
@@ -68,10 +73,10 @@ import org.powernukkitx.utils.Utils;
 import oshi.SystemInfo;
 import oshi.hardware.NetworkIF;
 import tel.schich.libdatachannel.LibDataChannelArchDetect;
-import tel.schich.libdatachannel.PeerConnectionConfiguration;
 
 import java.net.BindException;
 import java.net.DatagramSocket;
+import java.net.URI;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
@@ -107,7 +112,7 @@ public class Network implements NetworkInterface, SignalingService {
     @Getter
     private final NetworkSettings.TransportType transport;
     private final EventLoopGroup eventLoopGroup;
-    private final @Nullable NetherNetHTTPSignaling signaling;
+    private final @Nullable NetherNetHTTPServerSignaling signaling;
     private final @Nullable Channel channel;
     /** Every bound RakNet listener; {@link #channel} is the first of them. Empty on NetherNet. */
     private final List<Channel> rakChannels;
@@ -122,7 +127,7 @@ public class Network implements NetworkInterface, SignalingService {
     private NetworkState state = NetworkState.STARTING;
 
     public Network(Server server) {
-        this(server, Runtime.getRuntime().availableProcessors(), new ThreadFactoryBuilder().setNameFormat("Netty Server IO #%d").build());
+        this(server, Utils.backgroundPoolThreads(server.isLevelThreadMode()), new ThreadFactoryBuilder().setNameFormat("Netty Server IO #%d").build());
     }
 
     @SuppressWarnings("deprecation")
@@ -245,17 +250,11 @@ public class Network implements NetworkInterface, SignalingService {
         // Query keeps the UDP side of the listener port, so ICE can only have it when query is off
         final boolean iceOnListenerPort = icePort <= 0 && !queryEnabled;
         if (mode.binds() && icePort <= 0 && !iceOnListenerPort) {
-            log.warn("Query holds udp/{}, so NetherNet media falls back to an ephemeral port per peer. "
+            log.debug("Query holds udp/{}, so NetherNet media falls back to an ephemeral port per peer. "
                 + "Set network-settings.nethernet.udpPort to give it a fixed one", bindAddress.getPort());
         }
 
-        this.sessionInitializer =
-            new NetherNetServerInitializer(codec.getRaknetProtocolVersion(), log.isDebugEnabled()) {
-                @Override
-                protected void initSession(BedrockServerSession session) {
-                    Network.this.initSession(session);
-                }
-            };
+        this.sessionInitializer = this.netherNetInitializer(null);
 
         if (mode.binds()) {
             this.signaling = this.buildSignaling(settings, bindAddress, icePort, iceOnListenerPort, mode.builtin());
@@ -264,33 +263,40 @@ public class Network implements NetworkInterface, SignalingService {
                 ? new InetSocketAddress(bindAddress.getAddress(), settings.signalingPort())
                 : bindAddress;
 
-            this.channel = new ServerBootstrap()
+            final List<URI> iceServers = iceServers(settings);
+            final ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(this.eventLoopGroup)
                 .channelFactory(NetherNetChannelFactory.server(this.signaling))
                 .option(NetherChannelOption.NETHER_SERVER_RTC_HANDSHAKE_TIMEOUT_SECONDS, settings.handshakeTimeout())
                 .handler(new ChannelInitializer<>() {
                     @Override
                     protected void initChannel(Channel channel) {
-                        if (icePort <= 0) {
+                        if (iceServers.isEmpty()) {
                             return;
                         }
-                        // Runs before the first connection, so every peer sees the pinned port
+                        // Runs before the first connection, so every peer gathers through them
                         ChannelConfig options = channel.config();
                         options.setOption(NetherChannelOption.NETHER_PEER_CONNECTION_CONFIG,
-                            pinIce(options.getOption(NetherChannelOption.NETHER_PEER_CONNECTION_CONFIG),
-                                bindAddress.getAddress(), icePort));
+                            options.getOption(NetherChannelOption.NETHER_PEER_CONNECTION_CONFIG)
+                                .withIceServers(iceServers));
                     }
                 })
-                .childHandler(this.sessionInitializer)
+                .childHandler(this.sessionInitializer);
+            if (icePort > 0) {
+                // The channel pins ICE here and hands it to signalling, which STUN discovery needs
+                bootstrap.option(NetherChannelOption.NETHER_SERVER_ICE_ADDRESS,
+                    new InetSocketAddress(bindAddress.getAddress(), icePort));
+            }
+            this.channel = bootstrap
                 .bind(signalingAddress)
                 .syncUninterruptibly()
                 .channel();
 
             if (mode.builtin()) {
-                log.info("NetherNet signalling listening on tcp/{}{}", signalingAddress.getPort(),
+                log.debug("NetherNet signalling listening on tcp/{}{}", signalingAddress.getPort(),
                     icePort > 0 ? ", with WebRTC on udp/" + icePort : "");
             } else {
-                log.info("NetherNet is bound but serves no endpoint, offers must arrive through the signalling API");
+                log.debug("NetherNet is bound but serves no endpoint, offers must arrive through the signalling API");
             }
         } else {
             this.signaling = null;
@@ -314,6 +320,11 @@ public class Network implements NetworkInterface, SignalingService {
             @Override
             public BedrockServerSession createSession0(BedrockPeer peer, int subClientId) {
                 return new HoldableServerSession(peer, subClientId);
+            }
+
+            @Override
+            protected BedrockPeer createPeer(Channel channel) {
+                return new FlushablePeer(channel, this::createSession);
             }
 
             @Override
@@ -380,6 +391,20 @@ public class Network implements NetworkInterface, SignalingService {
     }
 
     /**
+     * The Bedrock pipeline as NetherNet carries it. Only the provider passes a reporter, builtin
+     * signalling has nobody to tell how a join went.
+     */
+    private ChannelHandler netherNetInitializer(@Nullable GameOutcomeReporter outcomes) {
+        return new NetherNetServerInitializer(NetworkConstants.CODEC.getRaknetProtocolVersion(), log.isDebugEnabled(),
+            outcomes) {
+            @Override
+            protected void initSession(BedrockServerSession session) {
+                Network.this.initSession(session);
+            }
+        };
+    }
+
+    /**
      * Registers with the provider, which then admits players onto a port of its own. A provider
      * that cannot be reached leaves the rest of the server alone, the same way signalling does.
      */
@@ -390,7 +415,7 @@ public class Network implements NetworkInterface, SignalingService {
                 + "no players will arrive through it");
             return null;
         }
-        NetherNetProvider provider = new NetherNetProvider(this.server, this.sessionInitializer);
+        NetherNetProvider provider = new NetherNetProvider(this.server, this::netherNetInitializer);
         try {
             provider.start(settings, address, udpPort);
             return provider;
@@ -427,24 +452,30 @@ public class Network implements NetworkInterface, SignalingService {
         }
     }
 
-    private NetherNetHTTPSignaling buildSignaling(NetherNetSettings settings, InetSocketAddress address, int icePort,
+    private NetherNetHTTPServerSignaling buildSignaling(NetherNetSettings settings, InetSocketAddress address, int icePort,
                                                   boolean iceOnListenerPort, boolean serveHttp) {
         try {
-            ServerIdentity identity = ServerIdentityProvider.identity(this.server);
-            log.info("NetherNet identifies this operator to players as {}", ServerIdentityProvider.domain(this.server));
+            OperatorIdentity identity = ServerIdentityProvider.identity(this.server);
+            log.debug("NetherNet identifies this operator to players as {}", ServerIdentityProvider.domain(this.server));
 
-            return new NetherNetHTTPSignaling.Builder()
+            IpRangeSet trustedProxies = TrustedProxies.parse(settings.trustedProxies());
+            // ok so STUN asks from the ICE port, without a fixed one there is nothing to discover
+            boolean fixedIcePort = icePort > 0 || iceOnListenerPort;
+            List<String> stunServers = stunServers(settings, fixedIcePort);
+            Set<String> advertised = advertisedAddresses(address, settings, !stunServers.isEmpty());
+
+            return new NetherNetHTTPServerSignaling.Builder()
                 .setIdentity(identity)
                 .setServeHttp(serveHttp)
-                .setTrustedProxies(TrustedProxies.parse(settings.trustedProxies()))
-                .setProxyProtocol(settings.proxyProtocol())
-                .setAdvertisedAddresses(advertisedAddresses(address, settings))
-                .setIceServers(iceServers(settings))
-                // A dedicated media port is pinned by the channel initialiser instead
+                .setForwardedForProxies(trustedProxies)
+                .setProxyProtocolProxies(settings.proxyProtocol() ? trustedProxies : IpRangeSet.empty())
+                .setAdvertisedAddresses(advertised)
+                .setStunServers(stunServers)
+                // A dedicated media port is handed to the channel as its ICE address instead
                 .setIceOnLocalPort(icePort <= 0 && iceOnListenerPort)
                 .setTokenTrust(TokenTrust.ANY)
-                .setMotdProvider((host, client) -> Network.this.advertisement())
-                .setPlayerFilter((host, player) -> Network.this.acceptsConnections())
+                .setMotdProvider((host, peer, client) -> Network.this.advertisement())
+                .setPlayerFilter((host, player) -> Network.this.acceptsConnections() ? null : JoinRefusal.FULL)
                 .build();
         } catch (Exception e) {
             throw new IllegalStateException("Failed to configure NetherNet signalling", e);
@@ -487,6 +518,13 @@ public class Network implements NetworkInterface, SignalingService {
             SharedPacketEncoder.NAME,
             new SharedPacketEncoder()
         );
+        if (session.getPeer().getChannel().pipeline().get(BedrockBatchEncoder.NAME) != null) {
+            session.getPeer().getChannel().pipeline().replace(
+                BedrockBatchEncoder.NAME,
+                BedrockBatchEncoder.NAME,
+                new FlatBatchEncoder()
+            );
+        }
 
         final InetSocketAddress address = (InetSocketAddress) session.getSocketAddress();
         if (this.getState() == NetworkState.STARTING || this.getState() == NetworkState.STOPPING) {
@@ -523,25 +561,47 @@ public class Network implements NetworkInterface, SignalingService {
      * The configured STUN and TURN servers, as one entry carrying every URL. Credentials belong in
      * the URL, which is the only place the configuration has to put them.
      */
-    private static List<NetherNetSignaling.IceServerInfo> iceServers(NetherNetSettings settings) {
+    private static List<URI> iceServers(NetherNetSettings settings) {
         List<String> urls = settings.iceServers();
         if (urls.isEmpty()) {
             return List.of();
         }
-        return List.of(new NetherNetSignaling.IceServerInfo.Builder().setUrls(List.copyOf(urls)).build());
+        return new IceServerInfo.Builder().setUrls(List.copyOf(urls)).build().toUris();
     }
 
     /**
-     * A dedicated media port multiplexes every peer over one socket. Without one, ICE gathers on
-     * the listener port when query is not holding its UDP side, and on ephemeral ports otherwise.
+     * The STUN servers asked for this machine's public address, which then goes into every answer.
+     * Advertised addresses already say what they would find, and the signalling refuses both.
      */
+    private static List<String> stunServers(NetherNetSettings settings, boolean fixedIcePort) {
+        List<String> servers = settings.stunServers().stream()
+            .map(String::trim)
+            .filter(server -> !server.isEmpty())
+            .distinct()
+            .toList();
+        if (servers.isEmpty() || !settings.advertiseAddresses().isEmpty()) {
+            return List.of();
+        }
+        if (!fixedIcePort) {
+            log.debug("NetherNet STUN discovery is off, as ICE has no fixed UDP port to ask from. "
+                + "Set network-settings.nethernet.udpPort to enable it");
+            return List.of();
+        }
+        return servers;
+    }
+
     /**
      * The addresses clients are told to connect to. Falling back to the bind address keeps a server
-     * bound to one public address from offering the internal addresses of its machine.
+     * bound to one public address from offering the internal addresses of its machine, unless STUN
+     * discovery is on, which finds better ones.
      */
-    private static Set<String> advertisedAddresses(InetSocketAddress address, NetherNetSettings settings) {
+    private static Set<String> advertisedAddresses(InetSocketAddress address, NetherNetSettings settings,
+                                                   boolean stunDiscovery) {
         if (!settings.advertiseAddresses().isEmpty()) {
             return Set.copyOf(settings.advertiseAddresses());
+        }
+        if (stunDiscovery) {
+            return Set.of();
         }
         InetAddress bound = address.getAddress();
         if (bound == null || bound.isAnyLocalAddress()) {
@@ -556,17 +616,6 @@ public class Network implements NetworkInterface, SignalingService {
             return 0;
         }
         return Math.max(port, 0);
-    }
-
-    private static PeerConnectionConfiguration pinIce(PeerConnectionConfiguration config, InetAddress host, int port) {
-        // A wildcard bind is left unset so ICE keeps gathering on every interface
-        if (host != null && !host.isAnyLocalAddress()) {
-            config = config.withBindAddress(host);
-        }
-        return config
-            .withEnableIceUdpMux(true)
-            .withPortRangeBegin(port)
-            .withPortRangeEnd(port);
     }
 
     record NetWorkStatisticData(long upload, long download) {
@@ -791,11 +840,11 @@ public class Network implements NetworkInterface, SignalingService {
 
     @Override
     public CompletableFuture<String> acceptOffer(String networkId, String offer, InetSocketAddress clientAddress) {
-        NetherNetHTTPSignaling signaling = this.signaling;
+        NetherNetHTTPServerSignaling signaling = this.signaling;
         if (signaling == null) {
             return CompletableFuture.failedFuture(new IllegalStateException("NetherNet is not bound"));
         }
-        return signaling.acceptOffer(networkId, offer, clientAddress, null);
+        return signaling.acceptOffer(networkId, offer, clientAddress, null, null);
     }
 
     /**

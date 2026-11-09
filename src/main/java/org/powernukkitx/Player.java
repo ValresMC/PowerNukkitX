@@ -24,13 +24,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.cloudburstmc.math.vector.Vector3f;
 import org.cloudburstmc.math.vector.Vector3i;
 import org.cloudburstmc.netty.channel.nethernet.NetherNetChannel;
-import org.cloudburstmc.netty.channel.raknet.RakServerChannel;
-import org.cloudburstmc.netty.handler.codec.raknet.common.RakSessionCodec;
 import org.cloudburstmc.protocol.bedrock.BedrockServerSession;
+import org.powernukkitx.entity.components.RideableComponent;
+import org.powernukkitx.entity.passive.EntityParrot;
 import org.cloudburstmc.protocol.bedrock.data.*;
 import org.cloudburstmc.protocol.bedrock.data.actor.ActorDataTypes;
 import org.cloudburstmc.protocol.bedrock.data.actor.ActorEvent;
 import org.cloudburstmc.protocol.bedrock.data.actor.ActorFlags;
+import org.cloudburstmc.protocol.bedrock.data.actor.ActorLink;
 import org.cloudburstmc.protocol.bedrock.data.actor.PropertySyncData;
 import org.cloudburstmc.protocol.bedrock.data.command.CommandData;
 import org.cloudburstmc.protocol.bedrock.data.command.CommandEnumData;
@@ -74,6 +75,7 @@ import org.powernukkitx.block.BlockEndPortal;
 import org.powernukkitx.block.BlockID;
 import org.powernukkitx.block.BlockLiquid;
 import org.powernukkitx.block.BlockRespawnAnchor;
+import org.powernukkitx.block.BlockState;
 import org.powernukkitx.block.BlockWood;
 import org.powernukkitx.block.BlockWool;
 import org.powernukkitx.block.customblock.CustomBlock;
@@ -97,6 +99,7 @@ import org.powernukkitx.entity.EntityLiving;
 import org.powernukkitx.entity.components.NameableComponent;
 import org.powernukkitx.entity.data.human.Skin;
 import org.powernukkitx.entity.data.warden.WardenWarningData;
+import org.powernukkitx.entity.effect.EffectType;
 import org.powernukkitx.entity.item.EntityFishingHook;
 import org.powernukkitx.entity.item.EntityItem;
 import org.powernukkitx.entity.item.EntityXpOrb;
@@ -112,6 +115,7 @@ import org.powernukkitx.event.entity.EntityDamageEvent.DamageCause;
 import org.powernukkitx.event.entity.EntityPortalEnterEvent;
 import org.powernukkitx.event.entity.EntityPortalEnterEvent.PortalType;
 import org.powernukkitx.event.entity.ProjectileLaunchEvent;
+import org.powernukkitx.event.inventory.InventoryCloseEvent;
 import org.powernukkitx.event.inventory.InventoryPickupArrowEvent;
 import org.powernukkitx.event.inventory.InventoryPickupTridentEvent;
 import org.powernukkitx.event.player.*;
@@ -127,6 +131,7 @@ import org.powernukkitx.inventory.EntityHandItem;
 import org.powernukkitx.inventory.HumanInventory;
 import org.powernukkitx.inventory.Inventory;
 import org.powernukkitx.inventory.PlayerCursorInventory;
+import org.powernukkitx.inventory.StructBlockInventory;
 import org.powernukkitx.inventory.fake.FakeInventory;
 import org.powernukkitx.inventory.fake.FakeInventoryType;
 import org.powernukkitx.item.Item;
@@ -167,6 +172,7 @@ import org.powernukkitx.nbt.tag.FloatTag;
 import org.powernukkitx.nbt.tag.ListTag;
 import org.powernukkitx.nbt.tag.StringTag;
 import org.powernukkitx.nbt.tag.Tag;
+import org.powernukkitx.network.FlushablePeer;
 import org.powernukkitx.network.primitiveshape.PrimitiveShapes;
 import org.powernukkitx.network.process.PacketHandler;
 import org.powernukkitx.network.process.PlayerSessionHolder;
@@ -250,6 +256,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     /// static fields
     public boolean playedBefore;
     public boolean spawned = false;
+    public boolean motionSent;
     public volatile boolean locallyInitialized = false;
     public volatile boolean loggedIn = false;
     public final HashSet<String> achievements = new HashSet<>();
@@ -271,7 +278,12 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     protected double blockBreakProgress = 0;
     protected double blockBreakSpeed = 0;
     protected int lastSentBreakTick = 0;
-    private static final double MAX_BLOCK_BREAK_SECONDS = 300.0;
+    private static final int BLOCK_BREAK_PARTICLE_INTERVAL = 5;
+    private BlockState breakingBlockState;
+    private Block pendingBlockBreakPrediction;
+    private static final int MAX_PENDING_BLOCK_ACTIONS = 64;
+    private ArrayDeque<PlayerBlockActionData> pendingBlockActions;
+    private Level pendingBlockActionsLevel;
     protected final BedrockServerSession session;
     protected final InetSocketAddress rawSocketAddress;
     protected final Map<UUID, Player> hiddenPlayers = new HashMap<>();
@@ -295,6 +307,16 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     protected int clientRequestedChunkRadius;
     protected boolean initialRespawnSearchSent;
     protected boolean initialRespawnReady;
+    private static final RideableComponent PARROT_SHOULDERS =
+            new RideableComponent(0, true,
+                    RideableComponent.DismountMode.DEFAULT,
+                    Set.of("parrot_tame"), "", 0, true, true, 2,
+                    List.of(
+                            new RideableComponent.Seat(0, 0,
+                                    new org.powernukkitx.math.Vector3f(0.4f, -0.2f, -0.1f), 0f, null, null, null),
+                            new RideableComponent.Seat(1, 2,
+                                    new org.powernukkitx.math.Vector3f(-0.4f, -0.2f, -0.1f), 0f, null, null, null)));
+
     protected Position initialRespawnPosition;
     protected int viewDistance;
     protected Position spawnPoint;
@@ -347,6 +369,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
      * drained in arrival order at the start of {@link #onUpdate}. See {@link #handlePacket}.
      */
     protected final Queue<BedrockPacket> inboundPackets = PlatformDependent.newMpscQueue();
+    private final AtomicBoolean inboundSignalled = new AtomicBoolean();
     private @Nullable Server.PreloadedPlayerData preloadedPlayerData;
     private Consumer<BedrockPacket> inboundProcessor;
     protected volatile String pendingClose;
@@ -359,7 +382,6 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     private int expLevel = 0;
     private int enchSeed;
     private final int loaderId;
-    private BlockVector3 lastBreakPosition = new BlockVector3();
     private boolean hasSeenCredits;
     private boolean wasInSoulSandCompatible;
     private float soulSpeedMultiplier = 1;
@@ -519,6 +541,17 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     }
 
     /**
+     * Writes the packets queued for this player right away instead of on the session's own timer,
+     * see {@link FlushablePeer}. Safe to call from any thread.
+     */
+    @ApiStatus.Internal
+    public void flushOutbound() {
+        if (this.session.getPeer() instanceof FlushablePeer peer) {
+            peer.flushQueued();
+        }
+    }
+
+    /**
      * Converts the server-side game mode to a network packet-compatible game mode ID
      * This method addresses the discrepancy where NK Observer Mode has an ID of 3, while the original ID is 6
      *
@@ -551,77 +584,72 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     }
 
     protected void onBlockBreakContinue(Vector3 pos, BlockFace face) {
-        if (this.isBreakingBlock()) {
-            var time = System.currentTimeMillis();
-            double miningTimeRequired;
-
-            if (this.breakingBlock instanceof CustomBlock customBlock) {
-                miningTimeRequired = customBlock.breakTime(this.inventory.getItemInMainHand(), this);
-            } else miningTimeRequired = this.breakingBlock.calculateBreakTime(this.inventory.getItemInMainHand(), this);
-
-            if (!(miningTimeRequired > 0)) {
-                this.resetBlockBreak();
-                return;
-            }
-            if (!this.isBreakStillValid(pos, miningTimeRequired)) {
-                this.onBlockBreakAbort(pos);
-                return;
-            }
-
-            if (miningTimeRequired > 0) {
-                double updatedBreakSpeed = calculateBlockBreakProgressPerTick(miningTimeRequired);
-
-                if (Math.abs(updatedBreakSpeed - this.blockBreakSpeed) > BLOCK_BREAK_SPEED_EPSILON) {
-                    final LevelEventPacket pk = new LevelEventPacket();
-                    pk.setType(LevelEvent.BLOCK_UPDATE_BREAK);
-                    pk.setPosition(Vector3f.from(this.breakingBlock.x, this.breakingBlock.y, this.breakingBlock.z));
-                    pk.setData(calculateNetworkBlockBreakSpeed(miningTimeRequired));
-                    this.broadcastBlockBreakEvent(this.breakingBlock, pk);
-                    this.blockBreakSpeed = updatedBreakSpeed;
-                }
-
-                if (face != null && !this.server.getSettings().miscSettings().overrideServerAuthBlockBreaking()) {
-                    this.level.addParticle(new BreakBlockParticle(pos.add(0.5, 0.5, 0.5), this.breakingBlock, face));
-                }
-
-                this.blockBreakProgress += this.blockBreakSpeed;
-
-                if (this.blockBreakProgress >= 1.0) {
-                    final LevelEventPacket stopPk = new LevelEventPacket();
-                    stopPk.setType(LevelEvent.BLOCK_STOP_BREAK);
-                    stopPk.setPosition(pos.toNetwork());
-                    this.broadcastBlockBreakEvent(pos, stopPk);
-
-                    this.resetBlockBreak();
-                    return;
-                }
-
-                breakingBlockTime = time;
-            }
+        Block target = this.breakingBlock;
+        if (target == null) {
+            return;
         }
+
+        if (this.isCreative() || !this.isBreakStillValid(target)) {
+            this.stopTrackedBlockBreak();
+            return;
+        }
+
+        double miningTime = this.calculateMiningTime(target, this.inventory.getItemInMainHand());
+        if (!Double.isFinite(miningTime) || miningTime < 0) {
+            this.stopTrackedBlockBreak();
+            return;
+        }
+
+        double tickSeconds = this.server.getNanosPerTick() / 1_000_000_000.0;
+        this.blockBreakProgress += miningTime == 0 ? 1 : tickSeconds / miningTime;
+        if (this.blockBreakProgress >= 1.0 - 1e-12) {
+            this.finishTrackedBlockBreak(target, face);
+            return;
+        }
+
+        double updatedBreakSpeed = calculateBlockBreakProgressPerTick(miningTime);
+        if (Math.abs(updatedBreakSpeed - this.blockBreakSpeed) > BLOCK_BREAK_SPEED_EPSILON) {
+            this.sendBlockBreakEvent(target, LevelEvent.BLOCK_UPDATE_BREAK, calculateNetworkBlockBreakSpeed(miningTime));
+            this.blockBreakSpeed = updatedBreakSpeed;
+        }
+
+        if (face != null && this.lastUpdate - this.lastSentBreakTick >= BLOCK_BREAK_PARTICLE_INTERVAL) {
+            this.level.addParticle(new BreakBlockParticle(target.add(0.5, 0.5, 0.5), target, face));
+            this.lastSentBreakTick = this.lastUpdate;
+        }
+        this.breakingBlockTime = System.currentTimeMillis();
     }
 
-    public void onBlockBreakStart(Vector3 pos, BlockFace face) {
+    /**
+     * Handles the start of a player's attack on a block. Survival and adventure mining
+     * track one block at a time. Call from the player's owning tick thread.
+     *
+     * @param pos targeted block position
+     * @param face targeted face
+     */
+    public void onBlockBreakStart(@NotNull Vector3 pos, @NotNull BlockFace face) {
         BlockVector3 blockPos = pos.asBlockVector3();
         long currentBreak = System.currentTimeMillis();
 
-        if (this.breakingBlock != null
-            && this.breakingBlock.getFloorX() == blockPos.x
-            && this.breakingBlock.getFloorY() == blockPos.y
-            && this.breakingBlock.getFloorZ() == blockPos.z) {
+        if (this.isBreakingBlockAt(blockPos) && this.isBreakStillValid(this.breakingBlock)) {
             this.breakingBlockFace = face;
             return;
         }
+        this.stopTrackedBlockBreak();
 
-        if (!this.canInteract(pos.add(0.5, 0.5, 0.5), this.isCreative() ? 13 : 7)) {
+        if (!this.spawned || !this.isAlive() || this.isSpectator() || !this.canInteract(pos.add(0.5, 0.5, 0.5))) {
             return;
         }
 
+        Level miningLevel = this.level;
         Block target = this.level.getBlock(pos);
         PlayerInteractEvent playerInteractEvent = new PlayerInteractEvent(this, this.inventory.getItemInMainHand(), target, face,
             target.isAir() ? Action.LEFT_CLICK_AIR : Action.LEFT_CLICK_BLOCK);
         this.getServer().getPluginManager().callEvent(playerInteractEvent);
         playerHandle.setInteract();
+        if (!this.loggedIn || !this.isAlive() || this.level != miningLevel) {
+            return;
+        }
         if (playerInteractEvent.isCancelled()) {
             this.denyBlockBreakCollision(blockPos);
             this.inventory.sendHeldItem(this);
@@ -633,6 +661,9 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         }
 
         target.onTouch(pos, this.getInventory().getItemInMainHand(), face, 0, 0, 0, this, playerInteractEvent.getAction());
+        if (!this.loggedIn || !this.isAlive() || this.level != miningLevel) {
+            return;
+        }
 
         Block block = target.getSide(face);
         Block fire = getFireAt(target, face);
@@ -649,7 +680,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         if (block.getId().equals(BlockID.SWEET_BERRY_BUSH) && block.isDefaultState()) {
             Item oldItem = playerInteractEvent.getItem();
             Item i = this.level.useBreakOn(block, oldItem, this, true);
-            if (this.isSurvival() || this.isAdventure()) {
+            if (i != null && (this.isSurvival() || this.isAdventure())) {
                 this.getFoodData().exhaust(0.005);
                 if (!i.equals(oldItem) || i.getCount() != oldItem.getCount()) {
                     inventory.setItemInMainHand(i);
@@ -659,39 +690,77 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             return;
         }
 
-        boolean canChangeBlock = target.isBlockChangeAllowed(this);
-        if (!canChangeBlock) {
-            this.denyBlockBreakCollision(blockPos);
-            this.getLevel().sendBlocks(new Player[]{this}, new Block[]{target}, UpdateBlockPacket.FLAG_ALL_PRIORITY, 0);
+        // Touching a block can change its state, for example when redstone ore lights up.
+        target = miningLevel.getBlock(pos, false);
+        if (!target.isBlockChangeAllowed(this)) {
+            this.resyncBlockBreak(blockPos);
+            return;
+        }
+        if (target.isAir()) {
             return;
         }
 
-        if (this.isSurvival() || this.isAdventure()) {
-            this.breakingBlockTime = currentBreak;
-            this.blockBreakProgress = 0;
+        this.lastBreak = currentBreak;
+        if (!this.isSurvival() && !this.isAdventure()) {
+            return;
+        }
 
-            Item hand = this.inventory.getItemInMainHand();
-            double miningTimeRequired = target instanceof CustomBlock customBlock ? customBlock.breakTime(hand, this) : target.calculateBreakTime(hand, this);
-            this.blockBreakSpeed = calculateBlockBreakProgressPerTick(miningTimeRequired);
-            int breakSpeed = calculateNetworkBlockBreakSpeed(miningTimeRequired);
-
-            if (breakSpeed > 0) {
-                final LevelEventPacket pk = new LevelEventPacket();
-                pk.setType(LevelEvent.BLOCK_START_BREAK);
-                pk.setPosition(pos.toNetwork());
-                pk.setData(breakSpeed);
-                this.broadcastBlockBreakEvent(pos, pk);
-
-                if (this.getLevel().isAntiXrayEnabled() && this.getLevel().getAntiXraySystem().isPreDeObfuscate()) {
-                    this.getLevel().getAntiXraySystem().deObfuscateBlock(this, face, target);
-                }
-            }
+        Item hand = this.inventory.getItemInMainHand();
+        double miningTime = this.calculateMiningTime(target, hand);
+        if (!Double.isFinite(miningTime) || miningTime < 0) {
+            return;
         }
 
         this.breakingBlock = target;
+        this.breakingBlockState = target.getBlockState();
         this.breakingBlockFace = face;
-        this.lastBreak = currentBreak;
-        this.lastBreakPosition = blockPos;
+        this.breakingBlockTime = currentBreak;
+        this.lastSentBreakTick = this.lastUpdate - BLOCK_BREAK_PARTICLE_INTERVAL;
+        if (miningTime == 0) {
+            this.finishTrackedBlockBreak(target, face);
+            return;
+        }
+
+        this.blockBreakSpeed = calculateBlockBreakProgressPerTick(miningTime);
+        this.sendBlockBreakEvent(target, LevelEvent.BLOCK_START_BREAK, calculateNetworkBlockBreakSpeed(miningTime));
+        if (miningLevel.isAntiXrayEnabled() && miningLevel.getAntiXraySystem().isPreDeObfuscate()) {
+            miningLevel.getAntiXraySystem().deObfuscateBlock(this, face, target);
+        }
+    }
+
+    private double calculateMiningTime(Block target, Item hand) {
+        if (target instanceof CustomBlock customBlock) {
+            return customBlock.breakTime(hand, this);
+        }
+
+        double seconds = target.calculateBreakTime(hand);
+        if (seconds <= 0) {
+            return seconds;
+        }
+        boolean airborne = !this.isOnGround() && !this.isFlying();
+        boolean underwater = this.isInsideOfWater()
+            && this.inventory.getHelmet().getEnchantmentLevel(Enchantment.ID_WATER_WORKER) < 1;
+        var haste = this.getEffect(EffectType.HASTE);
+        var fatigue = this.getEffect(EffectType.MINING_FATIGUE);
+        return applyMiningModifiers(seconds, airborne, underwater,
+            haste == null ? 0 : haste.getLevel(), fatigue == null ? 0 : fatigue.getLevel());
+    }
+
+    // RootMine-MP / PocketMine-MP survival mining modifiers (LGPL-3.0-or-later).
+    static double applyMiningModifiers(double seconds, boolean airborne, boolean underwater, int hasteLevel, int fatigueLevel) {
+        if (airborne) {
+            seconds *= 5;
+        }
+        if (underwater) {
+            seconds *= 5;
+        }
+        if (hasteLevel > 0) {
+            seconds /= (1 + 0.2 * hasteLevel) * Math.pow(1.2, hasteLevel);
+        }
+        if (fatigueLevel > 0) {
+            seconds /= Math.pow(0.21, fatigueLevel);
+        }
+        return seconds;
     }
 
     static int calculateNetworkBlockBreakSpeed(double miningTimeRequired) {
@@ -712,8 +781,12 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         return 1 / (miningTimeRequired * BEDROCK_CLIENT_TICKS_PER_SECOND);
     }
 
-    private void broadcastBlockBreakEvent(Vector3 pos, LevelEventPacket packet) {
-        this.getLevel().addChunkPacket(pos.getFloorX() >> 4, pos.getFloorZ() >> 4, packet);
+    private void sendBlockBreakEvent(Vector3 pos, LevelEvent type, int data) {
+        LevelEventPacket packet = new LevelEventPacket();
+        packet.setType(type);
+        packet.setPosition(pos.toNetwork());
+        packet.setData(data);
+        this.level.addChunkPacket(pos.getFloorX() >> 4, pos.getFloorZ() >> 4, packet);
     }
 
     private boolean isBreakingBlockAt(BlockVector3 blockPos) {
@@ -723,95 +796,254 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             && this.breakingBlock.getFloorZ() == blockPos.z;
     }
 
-    private boolean isBreakStillValid(Vector3 pos, double miningTimeRequired) {
-        if (!this.spawned || !this.isAlive()) {
-            return false;
-        }
-        if (!Double.isFinite(miningTimeRequired) || miningTimeRequired > MAX_BLOCK_BREAK_SECONDS) {
-            return false;
-        }
-        if (this.breakingBlock.getLevel() != this.level) {
-            return false;
-        }
-        if (!this.canInteract(pos.add(0.5, 0.5, 0.5), this.isCreative() ? 13 : 7)) {
-            return false;
-        }
-        Block current = this.level.getBlock(this.breakingBlock, false);
-        return current.getId().equals(this.breakingBlock.getId());
+    private boolean isBreakStillValid(Block target) {
+        return this.spawned && this.isAlive() && !this.isSpectator()
+            && target.getLevel() == this.level
+            && this.canInteract(target.add(0.5, 0.5, 0.5))
+            && this.level.getBlockState(target.getFloorX(), target.getFloorY(), target.getFloorZ(), 0, false)
+                .equals(this.breakingBlockState);
     }
 
     protected void resetBlockBreak() {
         this.blockBreakProgress = 0;
         this.blockBreakSpeed = 0;
         this.breakingBlock = null;
+        this.breakingBlockState = null;
         this.breakingBlockFace = null;
     }
 
-    public void onBlockBreakAbort(Vector3 pos) {
-        if (pos.distanceSquared(this) < 1000) { // same as with ACTION_START_BREAK
-            final LevelEventPacket pk = new LevelEventPacket();
-            pk.setType(LevelEvent.BLOCK_STOP_BREAK);
-            pk.setPosition(pos.toNetwork());
-            this.broadcastBlockBreakEvent(pos, pk);
+    private void stopTrackedBlockBreak() {
+        Block target = this.breakingBlock;
+        this.resetBlockBreak();
+        if (target != null && target.getLevel() == this.level
+            && this.level.isChunkLoaded(target.getFloorX() >> 4, target.getFloorZ() >> 4)) {
+            this.sendBlockBreakEvent(target, LevelEvent.BLOCK_STOP_BREAK, 0);
         }
-        resetBlockBreak();
     }
 
-    public void onBlockBreakComplete(BlockVector3 blockPos, BlockFace face) {
+    /**
+     * Cancels mining if the supplied position matches the player's current target.
+     * Call from the player's owning tick thread.
+     *
+     * @param pos position reported for the aborted attack
+     */
+    public void onBlockBreakAbort(@NotNull Vector3 pos) {
+        if (this.isBreakingBlockAt(pos.asBlockVector3())) {
+            this.stopTrackedBlockBreak();
+        }
+    }
+
+    void onBlockBreakAction(PlayerBlockActionData action) {
+        if (this.pendingBlockActions != null && this.pendingBlockActionsLevel != this.level) {
+            this.pendingBlockActions.clear();
+        }
+        if (this.pendingBlockBreakPrediction != null
+            || this.pendingBlockActions != null && !this.pendingBlockActions.isEmpty()) {
+            if (this.pendingBlockActions == null) {
+                this.pendingBlockActions = new ArrayDeque<>();
+            }
+            if (this.pendingBlockActions.size() >= MAX_PENDING_BLOCK_ACTIONS) {
+                this.pendingBlockActions.clear();
+                this.stopTrackedBlockBreak();
+                this.flushBlockBreakPrediction();
+                return;
+            }
+            this.pendingBlockActionsLevel = this.level;
+            this.pendingBlockActions.addLast(action);
+            return;
+        }
+        this.applyBlockBreakAction(action);
+    }
+
+    private void applyBlockBreakAction(PlayerBlockActionData action) {
+        BlockVector3 blockPos = BlockVector3.fromNetwork(action.getBlockPosition());
+        BlockFace face = BlockFace.fromIndex(action.getFacing());
+        PlayerBlockActionData previous = this.lastBlockAction;
+        switch (action.getPlayerActionType()) {
+            case START_DESTROY_BLOCK -> this.onBlockBreakStart(blockPos.asVector3(), face);
+            case CONTINUE_DESTROY_BLOCK -> {
+                if (previous == null || !action.getBlockPosition().equals(previous.getBlockPosition())
+                    || this.isBreakingBlock()
+                    || previous.getPlayerActionType() == PlayerActionType.PREDICT_DESTROY_BLOCK
+                    || previous.getPlayerActionType() == PlayerActionType.ABORT_DESTROY_BLOCK
+                    || previous.getPlayerActionType() == PlayerActionType.STOP_DESTROY_BLOCK) {
+                    this.onBlockBreakStart(blockPos.asVector3(), face);
+                }
+            }
+            case ABORT_DESTROY_BLOCK, STOP_DESTROY_BLOCK -> this.onBlockBreakAbort(blockPos.asVector3());
+            case PREDICT_DESTROY_BLOCK -> this.onBlockBreakPrediction(blockPos, face);
+        }
+        this.lastBlockAction = action;
+    }
+
+    private void drainBlockBreakActions() {
+        if (this.pendingBlockActions == null) {
+            return;
+        }
+        if (this.pendingBlockActionsLevel != this.level || !this.isAlive()) {
+            this.pendingBlockActions.clear();
+            return;
+        }
+        while (this.pendingBlockBreakPrediction == null && !this.pendingBlockActions.isEmpty()) {
+            this.applyBlockBreakAction(this.pendingBlockActions.removeFirst());
+            if (!this.loggedIn || !this.isAlive() || this.level != this.pendingBlockActionsLevel) {
+                this.pendingBlockActions.clear();
+                return;
+            }
+        }
+    }
+
+    void onBlockBreakPrediction(BlockVector3 blockPos, BlockFace face) {
+        if (!this.spawned || !this.isAlive() || this.isSpectator()) {
+            return;
+        }
+        if (this.isCreative()) {
+            this.onBlockBreakComplete(blockPos, face);
+            return;
+        }
+        if (this.isBreakingBlockAt(blockPos) && this.isBreakStillValid(this.breakingBlock)) {
+            if (this.pendingBlockBreakPrediction != this.breakingBlock) {
+                this.flushBlockBreakPrediction();
+            }
+            // Idle packet handling can run before the tick that finishes this block.
+            this.pendingBlockBreakPrediction = this.breakingBlock;
+            return;
+        }
+        this.resyncBlockBreak(blockPos);
+    }
+
+    private void flushBlockBreakPrediction() {
+        Block target = this.pendingBlockBreakPrediction;
+        this.pendingBlockBreakPrediction = null;
+        if (target != null && target.getLevel() == this.level) {
+            this.resyncBlockBreak(target.asBlockVector3());
+        }
+    }
+
+    private void finishTrackedBlockBreak(Block target, BlockFace face) {
+        if (!this.isBreakStillValid(target)) {
+            this.stopTrackedBlockBreak();
+            return;
+        }
+        BlockVector3 blockPos = target.asBlockVector3();
+        CompletedMining mining = new CompletedMining(this, target, this.breakingBlockState);
+        this.stopTrackedBlockBreak();
+        this.completeBlockBreak(blockPos, face, mining);
+    }
+
+    /**
+     * Attempts an explicit block break using the level's standard timing and permission checks.
+     * Call from the player's owning tick thread.
+     *
+     * @param blockPos block to break
+     * @param face targeted face, or null if unknown
+     */
+    public void onBlockBreakComplete(@NotNull BlockVector3 blockPos, @Nullable BlockFace face) {
         if (!this.spawned || !this.isAlive()) {
             return;
         }
-        Item handItem = this.getInventory().getItemInMainHand();
-        boolean tracked = this.isBreakingBlockAt(blockPos);
+        this.stopTrackedBlockBreak();
+        this.completeBlockBreak(blockPos, face, null);
+    }
 
-        if (tracked) {
-            Vector3 breakPosition = blockPos.asVector3();
-            final LevelEventPacket stopPk = new LevelEventPacket();
-            stopPk.setType(LevelEvent.BLOCK_STOP_BREAK);
-            stopPk.setPosition(breakPosition.toNetwork());
-            this.broadcastBlockBreakEvent(breakPosition, stopPk);
-        }
-
-        Item clone = handItem.clone();
-
-        boolean canInteract = this.canInteract(blockPos.add(0.5, 0.5, 0.5));
-        if (canInteract) {
-            handItem = this.level.useBreakOn(blockPos.asVector3(), face, handItem, this, true);
-            if (handItem != null && this.isSurvival()) {
-                this.getFoodData().exhaust(0.005);
-                if (handItem.equals(clone) && handItem.getCount() == clone.getCount()) {
-                    resetBlockBreak();
-                    return;
-                }
-
-                if (Objects.equals(clone.getId(), handItem.getId()) || handItem.isNull()) {
-                    inventory.setItemInMainHand(handItem, false);
-                } else {
-                    log.debug("Tried to set item {} but {} had item {} in their hand slot", handItem.getId(), this.getName(), clone.getId());
-                }
-                inventory.sendHeldItem(this.getViewers().values());
-            } else if (handItem == null) {
-                this.denyBlockBreakCollision(blockPos);
-                this.level.sendBlocks(new Player[]{this}, new Block[]{this.level.getBlock(blockPos.asVector3())}, UpdateBlockPacket.FLAG_ALL_PRIORITY, 0);
-            }
-            resetBlockBreak();
+    private void completeBlockBreak(BlockVector3 blockPos, BlockFace face, @Nullable CompletedMining mining) {
+        if (!this.canInteract(blockPos.add(0.5, 0.5, 0.5))) {
+            this.inventory.sendContents(this);
+            this.inventory.sendHeldItem(this);
+            this.resyncBlockBreak(blockPos);
             return;
         }
 
-        inventory.sendContents(this);
-        inventory.sendHeldItem(this);
-        this.denyBlockBreakCollision(blockPos);
+        HumanInventory inventory = this.getInventory();
+        int slot = inventory.getHeldItemIndex();
+        Item handItem = inventory.getItemInMainHand();
+        Item original = handItem.clone();
+        Level miningLevel = this.level;
+        Item result = mining == null
+            ? miningLevel.useBreakOn(blockPos.asVector3(), face, handItem, this, true)
+            : miningLevel.useBreakOn(blockPos.asVector3(), face, handItem, this, true, mining);
+        if (!this.loggedIn || this.level != miningLevel) {
+            return;
+        }
+        if (result == null) {
+            this.resyncBlockBreak(blockPos);
+            return;
+        }
+        if (!this.isSurvival() && !(mining != null && this.isAdventure())) {
+            return;
+        }
 
-        if (blockPos.distanceSquared(this) < 100) {
-            Block target = this.level.getBlock(blockPos.asVector3());
-            this.level.sendBlocks(new Player[]{this}, new Block[]{target}, UpdateBlockPacket.FLAG_ALL_PRIORITY);
+        this.getFoodData().exhaust(0.005);
+        if (result.equals(original) && result.getCount() == original.getCount()) {
+            return;
+        }
 
-            BlockEntity blockEntity = this.level.getBlockEntity(blockPos.asVector3());
-            if (blockEntity instanceof BlockEntitySpawnable) {
-                ((BlockEntitySpawnable) blockEntity).spawnTo(this);
+        Item current = inventory.getItem(slot);
+        if (current.equals(original) && current.getCount() == original.getCount()) {
+            if (Objects.equals(original.getId(), result.getId()) || result.isNull()) {
+                inventory.setItem(slot, result, false);
+                inventory.sendSlot(slot, this);
+                inventory.sendHeldItem(this.getViewers().values());
+            } else {
+                log.debug("Tried to set item {} but {} had item {} in their hand slot", result.getId(), this.getName(), original.getId());
             }
         }
-        resetBlockBreak();
+    }
+
+    private void resyncBlockBreak(BlockVector3 blockPos) {
+        if (blockPos.distanceSquared(this) >= 100) {
+            return;
+        }
+
+        Vector3 position = blockPos.asVector3();
+        if (!this.level.isChunkLoaded(blockPos.x >> 4, blockPos.z >> 4)) {
+            return;
+        }
+        Block target = this.level.getBlock(position, false);
+        if (!target.isAir()) {
+            this.denyBlockBreakCollision(blockPos);
+        }
+        Player[] recipient = {this};
+        this.level.sendBlocks(recipient, new Block[]{target}, UpdateBlockPacket.FLAG_ALL_PRIORITY, 0);
+        Block layerOne = this.level.getBlock(position, 1, false);
+        this.level.sendBlocks(recipient, new Block[]{layerOne}, UpdateBlockPacket.FLAG_ALL_PRIORITY, 1);
+        if (this.level.getBlockEntity(position) instanceof BlockEntitySpawnable blockEntity) {
+            blockEntity.spawnTo(this);
+        }
+    }
+
+    /**
+     * One-use proof that a player completed a mining attempt for a particular block.
+     */
+    @ApiStatus.Internal
+    public static final class CompletedMining {
+        private final Player player;
+        private final Block target;
+        private final BlockState state;
+        private boolean consumed;
+
+        private CompletedMining(Player player, Block target, BlockState state) {
+            this.player = player;
+            this.target = target;
+            this.state = state;
+        }
+
+        /**
+         * Validates the completed attempt against the current target on the owning tick thread.
+         *
+         * @param player player trying to break the block
+         * @param current current block at the requested position in layer zero
+         * @return whether the attempt matched and was consumed
+         */
+        public boolean consume(@NotNull Player player, @NotNull Block current) {
+            if (this.consumed || this.player != player || this.target.getLevel() != current.getLevel()
+                || this.target.getFloorX() != current.getFloorX() || this.target.getFloorY() != current.getFloorY()
+                || this.target.getFloorZ() != current.getFloorZ() || !this.state.equals(current.getBlockState())) {
+                return false;
+            }
+            this.consumed = true;
+            return true;
+        }
     }
 
     private void denyBlockBreakCollision(BlockVector3 blockPos) {
@@ -1039,7 +1271,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         if (endPortal) {//handle endPortal teleport
             if (!inEndPortal) {
                 inEndPortal = true;
-                if (this.getRiding() == null && this.getPassengers().isEmpty()) {
+                if (this.getRiding() == null && releaseShoulderParrots() && this.getPassengers().isEmpty()) {
                     EntityPortalEnterEvent ev = new EntityPortalEnterEvent(this, PortalType.END);
                     getServer().getPluginManager().callEvent(ev);
 
@@ -1354,7 +1586,22 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     protected void handlePacket(BedrockPacket packet) {
         if (!this.inboundPackets.offer(packet)) {
             log.warn("Failed to enqueue inbound packet {} for player {}", packet.getClass().getSimpleName(), this.getName());
+            return;
         }
+        this.server.onInboundQueued(this);
+    }
+
+    /**
+     * Marks this player as waiting for the server's idle inbound handling.
+     *
+     * @return whether it was not marked yet, so the caller has to queue it
+     */
+    boolean claimInboundSignal() {
+        return this.inboundSignalled.compareAndSet(false, true);
+    }
+
+    void releaseInboundSignal() {
+        this.inboundSignalled.set(false);
     }
 
     protected void drainInboundPackets() {
@@ -2144,7 +2391,10 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             }
 
             this.chunk.addEntity(this);
+            return;
         }
+
+        updateChunkSection();
     }
 
     protected void sendPlayStatus(PlayStatus status) {
@@ -2539,6 +2789,11 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     @Override
     public boolean canCollide() {
         return super.canCollide() && gamemode != SPECTATOR;
+    }
+
+    @Override
+    public boolean isCollisionEnabled() {
+        return super.isCollisionEnabled() && !this.isSpectator();
     }
 
     @Override
@@ -3473,18 +3728,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
      */
     public long getPing() {
         final Channel channel = this.session.getPeer().getChannel();
-        if (channel instanceof NetherNetChannel netherNet) {
-            return netherNet.getPing();
-        }
-        if (!(channel.parent() instanceof RakServerChannel rakServerChannel)) {
-            return -1;
-        }
-        var childChannel = rakServerChannel.getChildChannel(getSocketAddress());
-        if (childChannel == null) {
-            return -1;
-        }
-        var rakSessionCodec = childChannel.rakPipeline().get(RakSessionCodec.class);
-        return rakSessionCodec == null ? -1 : rakSessionCodec.getPing();
+        return channel instanceof NetherNetChannel netherNet ? netherNet.getPing() : -1;
     }
 
     public boolean sleepOn(Vector3 pos) {
@@ -3658,6 +3902,13 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             return false;
         }
 
+        if (this.gamemode != gamemode) {
+            this.stopTrackedBlockBreak();
+            this.pendingBlockBreakPrediction = null;
+            if (this.pendingBlockActions != null) {
+                this.pendingBlockActions.clear();
+            }
+        }
         this.gamemode = gamemode;
 
         if (this.isSpectator()) {
@@ -3804,6 +4055,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
                 packet.setTargetRuntimeID(this.runtimeId());
                 packet.setMotion(Vector3f.from(this.motionX, this.motionY, this.motionZ));
                 this.sendPacket(packet);  // Send it to self
+                this.motionSent = true;
             }
             if (this.motionY > 0) {
                 //todo: check this
@@ -3894,6 +4146,11 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         }
 
         if (!this.isAlive() && this.spawned) {
+            this.stopTrackedBlockBreak();
+            this.pendingBlockBreakPrediction = null;
+            if (this.pendingBlockActions != null) {
+                this.pendingBlockActions.clear();
+            }
             final Level owner = this.level;
             this.drainInboundPackets();
             if (this.level != owner) {
@@ -3919,6 +4176,24 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
 
         if (this.spawned) {
             final Level owner = this.level;
+            // Settle the previous mining interval before a prediction, abort or new target
+            // from this tick's packets can replace it.
+            boolean blockBreakTicked = this.pendingClose == null && this.breakingBlock != null
+                && !this.server.getSettings().miscSettings().overrideServerAuthBlockBreaking();
+            if (blockBreakTicked) {
+                this.onBlockBreakContinue(this.breakingBlock, this.breakingBlockFace);
+                if (!this.loggedIn || this.level != owner) {
+                    return true;
+                }
+            }
+            this.flushBlockBreakPrediction();
+            if (!this.loggedIn || this.level != owner) {
+                return true;
+            }
+            this.drainBlockBreakActions();
+            if (!this.loggedIn || this.level != owner) {
+                return true;
+            }
             this.drainInboundPackets();
 
             // Draining may close the player synchronously (e.g. self-kick), nulling the
@@ -3937,9 +4212,11 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             }
 
             if (this.motionX != 0 || this.motionY != 0 || this.motionZ != 0) {
-                this.setMotion(new Vector3(motionX, motionY, motionZ));
+                if (!this.motionSent) this.setMotion(new Vector3(motionX, motionY, motionZ));
                 motionX = motionY = motionZ = 0;
             }
+
+            this.motionSent = false;
 
             while (!this.clientMovements.isEmpty()) {
                 this.handleMovement(this.clientMovements.poll());
@@ -4020,7 +4297,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             if (!this.isSleeping()) {
                 this.timeSinceRest++;
             }
-            if (!this.server.getSettings().miscSettings().overrideServerAuthBlockBreaking()) {
+            if (!blockBreakTicked && !this.server.getSettings().miscSettings().overrideServerAuthBlockBreaking()) {
                 onBlockBreakContinue(breakingBlock, breakingBlockFace);
             }
 
@@ -4893,6 +5170,8 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         if (scoreboardManager != null) {
             scoreboardManager.beforePlayerQuit(this);
         }
+
+        releaseShoulderParrots();
 
         //dismount horse
         if (this.riding != null && this.riding.isRideable()) {
@@ -5894,6 +6173,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         }
 
         if (super.attack(source)) {
+            releaseShoulderParrots();
             if (this.getLastDamageCause() == source && this.spawned) {
                 if (source instanceof EntityDamageByEntityEvent entityDamageByEntityEvent) {
                     // Save the entity that last attacked the player in lastBeAttackEntity
@@ -6073,6 +6353,10 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         setOpenSignFront(null);
 
         this.setMotion(this.temporalVector.setComponents(0, 0, 0));
+        if (this.isCrawling()) {
+            this.setCrawling(false);
+            this.sendData(this);
+        }
 
         boolean switchLevel = false;
         if (!to.getLevel().equals(from.getLevel())) {
@@ -6329,9 +6613,18 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
      * @return the allocated window ID
      */
     public int allocateInventoryWindowId() {
-        this.windowsCnt = (byte) Math.max(1, ++this.windowsCnt % 100);
-        this.inventoryWindowId = this.windowsCnt;
+        this.inventoryWindowId = (byte) allocateTransientWindowId();
         return this.inventoryWindowId;
+    }
+
+    /**
+     * Allocates a transient container window ID without registering an inventory.
+     *
+     * @return the allocated window ID
+     */
+    public int allocateTransientWindowId() {
+        this.windowsCnt = (byte) Math.max(1, ++this.windowsCnt % 100);
+        return this.windowsCnt;
     }
 
     /**
@@ -6365,8 +6658,8 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
      * @return The unique identifier assigned to the window if successfully added and opened; -1 if the window fails to be added.
      */
     public int addWindow(@NotNull Inventory inventory) {
-        if (getTopWindow().isPresent() || inventoryOpen) return -1;
         Preconditions.checkNotNull(inventory);
+        if (getTopWindow().isPresent() || inventoryOpen) return -1;
         if (this.windows.containsKey(inventory)) {
             return this.windows.get(inventory);
         }
@@ -6445,6 +6738,21 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             this.windows.remove(inventory);
             updateTrackingPositions(true);
         }
+    }
+
+    /**
+     * Completes a Structure Block editor window already closed by the client, without sending another close packet.
+     *
+     * @param inventory the Structure Block editor associated with the client update packet
+     */
+    public void finishEditorWindow(@NotNull Inventory inventory) {
+        Preconditions.checkArgument(inventory instanceof StructBlockInventory);
+        if (!this.windows.containsKey(inventory)) return;
+
+        server.getPluginManager().callEvent(new InventoryCloseEvent(inventory, this));
+        inventory.getViewers().remove(this);
+        this.windows.remove(inventory);
+        updateTrackingPositions(true);
     }
 
     /**
@@ -6741,6 +7049,10 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     @Override
     public boolean switchLevel(Level level) {
         Level oldLevel = this.level;
+        if (oldLevel != level && !releaseShoulderParrots()) return false;
+        if (oldLevel != level && this.breakingBlock != null) {
+            this.stopTrackedBlockBreak();
+        }
         if (super.switchLevel(level)) {
             this.clientMovements.clear();
             Position spawn = level.getSpawnLocation();
@@ -6983,27 +7295,38 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
 
             //Mending
             ArrayList<Integer> itemsWithMending = new ArrayList<>();
-            for (int i = 0; i < 4; i++) {
-                if (inventory.getArmorItem(i).hasEnchantment(Enchantment.ID_MENDING)) {
-                    itemsWithMending.add(inventory.getSize() + i);
+            int[] equipmentSlots = {
+                    inventory.getHeldItemIndex(), -1,
+                    HumanInventory.ARMORS_INDEX, HumanInventory.ARMORS_INDEX + 1,
+                    HumanInventory.ARMORS_INDEX + 2, HumanInventory.ARMORS_INDEX + 3
+            };
+            for (int slot : equipmentSlots) {
+                Item equipped = slot == -1 ? getOffhandInventory().getItem(0) : inventory.getItem(slot);
+                if (equipped.hasEnchantment(Enchantment.ID_MENDING)
+                        && equipped.getMaxDurability() > 0
+                        && !equipped.isUnbreakable()
+                        && !equipped.getNbt().getBoolean("Unbreakable")
+                        && equipped.getDamage() > 0) {
+                    itemsWithMending.add(slot);
                 }
             }
-            if (inventory.getItemInMainHand().hasEnchantment(Enchantment.ID_MENDING)) {
-                itemsWithMending.add(inventory.getHeldItemIndex());
-            }
-            if (!itemsWithMending.isEmpty()) {
-                Random rand = new Random();
-                Integer itemToRepair = itemsWithMending.get(rand.nextInt(itemsWithMending.size()));
-                Item toRepair = inventory.getItem(itemToRepair);
-                if (toRepair instanceof ItemTool || toRepair instanceof ItemArmor) {
-                    if (toRepair.getDamage() > 0) {
-                        int dmg = toRepair.getDamage() - exp;
-                        if (dmg < 0) {
-                            exp = Math.abs(dmg);
-                            dmg = 0;
+            if (exp > 0 && !itemsWithMending.isEmpty()) {
+                int slot = itemsWithMending.get(ThreadLocalRandom.current().nextInt(itemsWithMending.size()));
+                Item toRepair = slot == -1 ? getOffhandInventory().getItem(0) : inventory.getItem(slot);
+                String itemId = toRepair.getId();
+                int previousDamage = toRepair.getDamage();
+                int repaired = (int) Math.min(previousDamage, (long) exp * 2);
+                toRepair.setDamage(previousDamage - repaired);
+                if (toRepair.getDamage() < previousDamage) {
+                    boolean applied = slot == -1
+                            ? getOffhandInventory().setItem(0, toRepair)
+                            : inventory.setItem(slot, toRepair);
+                    if (applied) {
+                        Item updated = slot == -1 ? getOffhandInventory().getItem(0) : inventory.getItem(slot);
+                        if (!updated.isNull() && itemId.equals(updated.getId())) {
+                            int actualRepair = Math.max(0, Math.min(repaired, previousDamage - updated.getDamage()));
+                            exp -= actualRepair / 2;
                         }
-                        toRepair.setDamage(dmg);
-                        inventory.setItem(itemToRepair, toRepair);
                     }
                 }
             }
@@ -7521,6 +7844,89 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         return Server.resolveXuid(this.info, this.server.getProxyAuthProvider());
     }
 
+    /** @return the two shoulder seats reserved for tame parrots */
+    @Override
+    public @NotNull RideableComponent getComponentRideable() {
+        return PARROT_SHOULDERS;
+    }
+
+    /**
+     * Returns a shoulder's protocol offset without adding a vehicle base offset.
+     * @param seatIndex the shoulder index
+     * @param passenger the seated entity
+     * @return the passenger's seat offset
+     */
+    @Override
+    @NotNull
+    public org.powernukkitx.math.Vector3f getSeatOffsetFor(int seatIndex, @NotNull Entity passenger) {
+        if (passenger instanceof EntityParrot) {
+            return new org.powernukkitx.math.Vector3f(seatIndex == 0 ? 0.4f : -0.4f, -0.2f, -0.1f);
+        }
+        return super.getSeatOffsetFor(seatIndex, passenger);
+    }
+
+    @Override
+    protected void applySeatOffsets() {
+        super.applySeatOffsets();
+        for (Entity passenger : passengers) {
+            if (passenger instanceof EntityParrot) passenger.sendData(this);
+        }
+    }
+
+    @Override
+    protected void broadcastLinkPacket(Entity rider, ActorLinkType type, boolean riderInitiated) {
+        super.broadcastLinkPacket(rider, type, riderInitiated);
+        SetActorLinkPacket packet = new SetActorLinkPacket();
+        packet.setLink(new ActorLink(uniqueIdLong(), rider.uniqueIdLong(), type, false, riderInitiated, 0f));
+        sendPacket(packet);
+        if (rider instanceof EntityParrot && type != ActorLinkType.NONE) {
+            rider.sendData(getViewers().values().toArray(Player.EMPTY_ARRAY));
+            rider.sendData(this);
+        }
+    }
+
+    private boolean releaseShoulderParrots() {
+        if (passengers.isEmpty()) return true;
+        for (Entity passenger : List.copyOf(passengers)) {
+            if (passenger instanceof EntityParrot && !dismountEntity(passenger, true, false)) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Applies the shoulder search delay and cleans up links when either endpoint disappears.
+     * Exit cancellation is respected while both the player and parrot remain available.
+     * @param entity the passenger to release
+     * @param sendLinks whether to send the link change to viewers
+     * @param riderInitiated whether the passenger initiated the dismount
+     * @return whether the passenger was released
+     */
+    @Override
+    public boolean dismountEntity(Entity entity, boolean sendLinks, boolean riderInitiated) {
+        boolean dismounted = super.dismountEntity(entity, sendLinks, riderInitiated);
+        if (!dismounted && entity instanceof EntityParrot && isPassenger(entity)
+                && (!isOnline() || entity.closed)) {
+            if (sendLinks) broadcastLinkPacket(entity, ActorLinkType.NONE, riderInitiated);
+            detachPassenger(entity);
+            updatePassengers(sendLinks, false);
+            dismounted = true;
+        }
+        if (dismounted && entity instanceof EntityParrot parrot) parrot.onShoulderDismounted();
+        return dismounted;
+    }
+
+    @Override
+    protected void updatePassengerPosition(Entity passenger) {
+        if (passenger instanceof EntityParrot) {
+            org.powernukkitx.math.Vector3f seat = passenger.getSeatPosition(passenger);
+            double angle = Math.toRadians(yaw);
+            passenger.setPosition(new Vector3(x + seat.x * Math.cos(angle) - seat.z * Math.sin(angle),
+                    y + getHeight() + seat.y, z + seat.x * Math.sin(angle) + seat.z * Math.cos(angle)));
+            return;
+        }
+        super.updatePassengerPosition(passenger);
+    }
+
     /**
      * Returns the flight status of player
      */
@@ -7699,8 +8105,9 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     }
 
     /**
-     * Sends commands available to this player, generating each command instance once even when
-     * registered under several aliases. Permissions and translated data are evaluated per player.
+     * Sends permitted, registered client commands using their registered labels.
+     * Aliases of the same command do not create duplicate entries. No packet is sent
+     * when no valid command data is available. Call on the main server loop.
      */
     public void syncAvailableCommands() {
         AvailableCommandsPacket pk = new AvailableCommandsPacket();
@@ -7713,25 +8120,25 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         synchronized (commands) {
             snapshot = new ArrayList<>(commands.values());
         }
-        final Set<Command> processed = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Set<Command> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Command command : snapshot) {
-            if (!processed.add(command)) {
+            if (!command.testPermissionSilent(this.getPlayer()) || !command.isRegistered() || command.isServerSideOnly()) {
                 continue;
             }
-            if (!command.testPermissionSilent(this.getPlayer()) || !command.isRegistered() || command.isServerSideOnly()) {
+            if (!distinct.add(command)) {
                 continue;
             }
             ++count;
             CommandDataVersions data0 = command.generateCustomCommandData(this.getPlayer());
-            data.put(command.getName(), data0);
+            data.put(command.getLabel(), data0);
         }
         if (count > 0) {
             Map<String, CommandDataVersions> filtered = getStringCommandDataVersionsMap(data);
 
             if (!filtered.isEmpty()) {
                 final List<CommandData> commandData = new ObjectArrayList<>();
-                for (CommandDataVersions value : filtered.values()) {
-                    commandData.addAll(value.toNetwork());
+                for (Entry<String, CommandDataVersions> entry : filtered.entrySet()) {
+                    commandData.addAll(entry.getValue().toNetwork(entry.getKey()));
                 }
 
                 pk.getCommands().addAll(commandData);

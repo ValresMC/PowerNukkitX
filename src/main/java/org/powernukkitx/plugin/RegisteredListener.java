@@ -5,6 +5,7 @@ import org.powernukkitx.event.Event;
 import org.powernukkitx.event.EventPriority;
 import org.powernukkitx.event.Listener;
 import org.powernukkitx.utils.EventException;
+import org.powernukkitx.profiler.PulseProfiler;
 
 /**
  * @author MagicDroidX (Nukkit Project)
@@ -21,6 +22,7 @@ public class RegisteredListener {
     private EventExecutor executor;
 
     private final boolean ignoreCancelled;
+    private final PulseProfiler.Probe pulseProbe;
 
     public RegisteredListener(Listener listener, EventExecutor executor, EventPriority priority, Plugin plugin, boolean ignoreCancelled) {
         this.listener = listener;
@@ -28,6 +30,7 @@ public class RegisteredListener {
         this.plugin = plugin;
         this.executor = executor;
         this.ignoreCancelled = ignoreCancelled;
+        this.pulseProbe = PulseProfiler.listener(plugin, listener, executor);
     }
 
     public Listener getListener() {
@@ -48,6 +51,7 @@ public class RegisteredListener {
                 return;
             }
         }
+        long pulseToken = pulseProbe.begin();
         try {
             executor.execute(listener, event);
         } catch (IllegalAccessError | NoSuchMethodError e) { // escape hatch for when the dynamically compiled bytecode call fails
@@ -55,6 +59,8 @@ public class RegisteredListener {
                 executor = new MethodEventExecutor(compiledExecutor.getOriginMethod());
                 executor.execute(listener, event);
             }
+        } finally {
+            pulseProbe.end(pulseToken);
         }
     }
 
