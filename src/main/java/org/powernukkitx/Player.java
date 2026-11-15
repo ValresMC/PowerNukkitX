@@ -279,8 +279,13 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     protected double blockBreakSpeed = 0;
     protected int lastSentBreakTick = 0;
     private static final int BLOCK_BREAK_PARTICLE_INTERVAL = 5;
+    private static final int CONTINUOUS_BLOCK_BREAK_DELAY_MILLIS = 250;
+    private static final int BLOCK_BREAK_PREDICTION_GRACE_MILLIS = 250;
     private BlockState breakingBlockState;
-    private Block pendingBlockBreakPrediction;
+    private Level blockBreakCooldownLevel;
+    private int blockBreakCooldownUntilTick;
+    private PlayerBlockActionData deferredBlockBreak;
+    private BlockBreakPrediction pendingBlockBreakPrediction;
     private static final int MAX_PENDING_BLOCK_ACTIONS = 64;
     private ArrayDeque<PlayerBlockActionData> pendingBlockActions;
     private Level pendingBlockActionsLevel;
@@ -603,7 +608,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         double tickSeconds = this.server.getNanosPerTick() / 1_000_000_000.0;
         this.blockBreakProgress += miningTime == 0 ? 1 : tickSeconds / miningTime;
         if (this.blockBreakProgress >= 1.0 - 1e-12) {
-            this.finishTrackedBlockBreak(target, face);
+            this.finishTrackedBlockBreak(target, face, miningTime > 1.0 / BEDROCK_CLIENT_TICKS_PER_SECOND);
             return;
         }
 
@@ -622,7 +627,8 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
 
     /**
      * Handles the start of a player's attack on a block. Survival and adventure mining
-     * track one block at a time. Call from the player's owning tick thread.
+     * track one block at a time. A new attack replaces a deferred target from continuous mining.
+     * Call from the player's owning tick thread.
      *
      * @param pos targeted block position
      * @param face targeted face
@@ -635,6 +641,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             this.breakingBlockFace = face;
             return;
         }
+        this.clearBlockBreakCooldown();
         this.stopTrackedBlockBreak();
 
         if (!this.spawned || !this.isAlive() || this.isSpectator() || !this.canInteract(pos.add(0.5, 0.5, 0.5))) {
@@ -717,7 +724,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         this.breakingBlockTime = currentBreak;
         this.lastSentBreakTick = this.lastUpdate - BLOCK_BREAK_PARTICLE_INTERVAL;
         if (miningTime == 0) {
-            this.finishTrackedBlockBreak(target, face);
+            this.finishTrackedBlockBreak(target, face, false);
             return;
         }
 
@@ -796,6 +803,11 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             && this.breakingBlock.getFloorZ() == blockPos.z;
     }
 
+    private boolean isDeferredBlockBreakAt(BlockVector3 blockPos) {
+        return this.blockBreakCooldownLevel == this.level && this.deferredBlockBreak != null
+            && this.deferredBlockBreak.getBlockPosition().equals(blockPos.toNetwork());
+    }
+
     private boolean isBreakStillValid(Block target) {
         return this.spawned && this.isAlive() && !this.isSpectator()
             && target.getLevel() == this.level
@@ -821,14 +833,40 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         }
     }
 
+    private void clearBlockBreakCooldown() {
+        this.blockBreakCooldownLevel = null;
+        this.deferredBlockBreak = null;
+    }
+
+    private void resumeContinuousBlockBreak(int currentTick) {
+        if (this.blockBreakCooldownLevel != this.level) {
+            this.clearBlockBreakCooldown();
+            return;
+        }
+        if (currentTick - this.blockBreakCooldownUntilTick < 0) {
+            return;
+        }
+
+        PlayerBlockActionData action = this.deferredBlockBreak;
+        this.clearBlockBreakCooldown();
+        if (action != null) {
+            Vector3 pos = BlockVector3.fromNetwork(action.getBlockPosition()).asVector3();
+            this.onBlockBreakStart(pos, BlockFace.fromIndex(action.getFacing()));
+        }
+    }
+
     /**
-     * Cancels mining if the supplied position matches the player's current target.
+     * Cancels mining if the supplied position matches the player's active or deferred target.
      * Call from the player's owning tick thread.
      *
      * @param pos position reported for the aborted attack
      */
     public void onBlockBreakAbort(@NotNull Vector3 pos) {
-        if (this.isBreakingBlockAt(pos.asBlockVector3())) {
+        BlockVector3 blockPos = pos.asBlockVector3();
+        if (this.isDeferredBlockBreakAt(blockPos)) {
+            this.clearBlockBreakCooldown();
+        }
+        if (this.isBreakingBlockAt(blockPos)) {
             this.stopTrackedBlockBreak();
         }
     }
@@ -837,13 +875,14 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         if (this.pendingBlockActions != null && this.pendingBlockActionsLevel != this.level) {
             this.pendingBlockActions.clear();
         }
-        if (this.pendingBlockBreakPrediction != null
+        if (this.isWaitingForPredictedMiningTick()
             || this.pendingBlockActions != null && !this.pendingBlockActions.isEmpty()) {
             if (this.pendingBlockActions == null) {
                 this.pendingBlockActions = new ArrayDeque<>();
             }
             if (this.pendingBlockActions.size() >= MAX_PENDING_BLOCK_ACTIONS) {
                 this.pendingBlockActions.clear();
+                this.deferredBlockBreak = null;
                 this.stopTrackedBlockBreak();
                 this.flushBlockBreakPrediction();
                 return;
@@ -856,13 +895,25 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     }
 
     private void applyBlockBreakAction(PlayerBlockActionData action) {
+        if (action.getPlayerActionType() == PlayerActionType.STOP_DESTROY_BLOCK) {
+            // The stop action in PlayerAuthInput has no target coordinates.
+            this.deferredBlockBreak = null;
+            if (this.breakingBlock != null) {
+                this.onBlockBreakAbort(this.breakingBlock.asBlockVector3().asVector3());
+            }
+            this.lastBlockAction = action;
+            return;
+        }
+
         BlockVector3 blockPos = BlockVector3.fromNetwork(action.getBlockPosition());
         BlockFace face = BlockFace.fromIndex(action.getFacing());
         PlayerBlockActionData previous = this.lastBlockAction;
         switch (action.getPlayerActionType()) {
             case START_DESTROY_BLOCK -> this.onBlockBreakStart(blockPos.asVector3(), face);
             case CONTINUE_DESTROY_BLOCK -> {
-                if (previous == null || !action.getBlockPosition().equals(previous.getBlockPosition())
+                if (this.blockBreakCooldownLevel != null && this.blockBreakCooldownLevel == this.level) {
+                    this.deferredBlockBreak = action;
+                } else if (previous == null || !action.getBlockPosition().equals(previous.getBlockPosition())
                     || this.isBreakingBlock()
                     || previous.getPlayerActionType() == PlayerActionType.PREDICT_DESTROY_BLOCK
                     || previous.getPlayerActionType() == PlayerActionType.ABORT_DESTROY_BLOCK
@@ -870,7 +921,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
                     this.onBlockBreakStart(blockPos.asVector3(), face);
                 }
             }
-            case ABORT_DESTROY_BLOCK, STOP_DESTROY_BLOCK -> this.onBlockBreakAbort(blockPos.asVector3());
+            case ABORT_DESTROY_BLOCK -> this.onBlockBreakAbort(blockPos.asVector3());
             case PREDICT_DESTROY_BLOCK -> this.onBlockBreakPrediction(blockPos, face);
         }
         this.lastBlockAction = action;
@@ -884,7 +935,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             this.pendingBlockActions.clear();
             return;
         }
-        while (this.pendingBlockBreakPrediction == null && !this.pendingBlockActions.isEmpty()) {
+        while (!this.isWaitingForPredictedMiningTick() && !this.pendingBlockActions.isEmpty()) {
             this.applyBlockBreakAction(this.pendingBlockActions.removeFirst());
             if (!this.loggedIn || !this.isAlive() || this.level != this.pendingBlockActionsLevel) {
                 this.pendingBlockActions.clear();
@@ -901,26 +952,53 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             this.onBlockBreakComplete(blockPos, face);
             return;
         }
-        if (this.isBreakingBlockAt(blockPos) && this.isBreakStillValid(this.breakingBlock)) {
-            if (this.pendingBlockBreakPrediction != this.breakingBlock) {
-                this.flushBlockBreakPrediction();
-            }
-            // Idle packet handling can run before the tick that finishes this block.
-            this.pendingBlockBreakPrediction = this.breakingBlock;
+        boolean matchesTarget = this.isBreakingBlockAt(blockPos);
+        boolean matchesDeferred = this.isDeferredBlockBreakAt(blockPos);
+        if (!(matchesTarget && this.isBreakStillValid(this.breakingBlock))
+            && !(matchesDeferred && this.canInteract(blockPos.add(0.5, 0.5, 0.5))
+                && this.level.isChunkLoaded(blockPos.x >> 4, blockPos.z >> 4)
+                && !this.level.getBlock(blockPos.x, blockPos.y, blockPos.z, false).isAir())) {
+            this.resyncBlockBreak(blockPos);
             return;
         }
-        this.resyncBlockBreak(blockPos);
+        BlockBreakPrediction pending = this.pendingBlockBreakPrediction;
+        if (pending != null && pending.level() == this.level && pending.position().equals(blockPos)) {
+            return;
+        }
+        this.flushBlockBreakPrediction();
+        this.denyBlockBreakCollision(blockPos);
+        int graceTicks = Math.ceilDiv(BLOCK_BREAK_PREDICTION_GRACE_MILLIS * this.server.getBaseTps(), 1000);
+        this.pendingBlockBreakPrediction = new BlockBreakPrediction(this.level, blockPos.clone(), this.lastUpdate,
+            this.lastUpdate + graceTicks);
+    }
+
+    private boolean isWaitingForPredictedMiningTick() {
+        // Preserve the first mining tick before processing a stop or a new target from the same input.
+        BlockBreakPrediction pending = this.pendingBlockBreakPrediction;
+        return pending != null && pending.level() == this.level && pending.receivedTick() == this.lastUpdate
+            && this.isBreakingBlockAt(pending.position());
+    }
+
+    private void resolveBlockBreakPrediction() {
+        BlockBreakPrediction pending = this.pendingBlockBreakPrediction;
+        if (pending != null && (pending.level() != this.level || this.lastUpdate - pending.correctionTick() >= 0
+            || !this.isBreakingBlockAt(pending.position()) && !this.isDeferredBlockBreakAt(pending.position()))) {
+            this.flushBlockBreakPrediction();
+        }
     }
 
     private void flushBlockBreakPrediction() {
-        Block target = this.pendingBlockBreakPrediction;
+        BlockBreakPrediction pending = this.pendingBlockBreakPrediction;
         this.pendingBlockBreakPrediction = null;
-        if (target != null && target.getLevel() == this.level) {
-            this.resyncBlockBreak(target.asBlockVector3());
+        if (pending != null && pending.level() == this.level) {
+            this.resyncBlockBreak(pending.position());
         }
     }
 
-    private void finishTrackedBlockBreak(Block target, BlockFace face) {
+    private record BlockBreakPrediction(Level level, BlockVector3 position, int receivedTick, int correctionTick) {
+    }
+
+    private void finishTrackedBlockBreak(Block target, BlockFace face, boolean delayNextBreak) {
         if (!this.isBreakStillValid(target)) {
             this.stopTrackedBlockBreak();
             return;
@@ -928,12 +1006,12 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         BlockVector3 blockPos = target.asBlockVector3();
         CompletedMining mining = new CompletedMining(this, target, this.breakingBlockState);
         this.stopTrackedBlockBreak();
-        this.completeBlockBreak(blockPos, face, mining);
+        this.completeBlockBreak(blockPos, face, mining, delayNextBreak);
     }
 
     /**
      * Attempts an explicit block break using the level's standard timing and permission checks.
-     * Call from the player's owning tick thread.
+     * Clears any active or deferred mining attempt. Call from the player's owning tick thread.
      *
      * @param blockPos block to break
      * @param face targeted face, or null if unknown
@@ -942,11 +1020,12 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         if (!this.spawned || !this.isAlive()) {
             return;
         }
+        this.clearBlockBreakCooldown();
         this.stopTrackedBlockBreak();
-        this.completeBlockBreak(blockPos, face, null);
+        this.completeBlockBreak(blockPos, face, null, false);
     }
 
-    private void completeBlockBreak(BlockVector3 blockPos, BlockFace face, @Nullable CompletedMining mining) {
+    private void completeBlockBreak(BlockVector3 blockPos, BlockFace face, @Nullable CompletedMining mining, boolean delayNextBreak) {
         if (!this.canInteract(blockPos.add(0.5, 0.5, 0.5))) {
             this.inventory.sendContents(this);
             this.inventory.sendHeldItem(this);
@@ -973,6 +1052,11 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             return;
         }
 
+        if (delayNextBreak && this.breakingBlock == null) {
+            this.blockBreakCooldownLevel = miningLevel;
+            int delayTicks = Math.ceilDiv(CONTINUOUS_BLOCK_BREAK_DELAY_MILLIS * this.server.getBaseTps(), 1000);
+            this.blockBreakCooldownUntilTick = this.lastUpdate + delayTicks;
+        }
         this.getFoodData().exhaust(0.005);
         if (result.equals(original) && result.getCount() == original.getCount()) {
             return;
@@ -991,6 +1075,10 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
     }
 
     private void resyncBlockBreak(BlockVector3 blockPos) {
+        BlockBreakPrediction pending = this.pendingBlockBreakPrediction;
+        if (pending != null && pending.level() == this.level && pending.position().equals(blockPos)) {
+            this.pendingBlockBreakPrediction = null;
+        }
         if (blockPos.distanceSquared(this) >= 100) {
             return;
         }
@@ -3903,8 +3991,9 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         }
 
         if (this.gamemode != gamemode) {
+            this.clearBlockBreakCooldown();
             this.stopTrackedBlockBreak();
-            this.pendingBlockBreakPrediction = null;
+            this.flushBlockBreakPrediction();
             if (this.pendingBlockActions != null) {
                 this.pendingBlockActions.clear();
             }
@@ -4146,8 +4235,9 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
         }
 
         if (!this.isAlive() && this.spawned) {
+            this.clearBlockBreakCooldown();
             this.stopTrackedBlockBreak();
-            this.pendingBlockBreakPrediction = null;
+            this.flushBlockBreakPrediction();
             if (this.pendingBlockActions != null) {
                 this.pendingBlockActions.clear();
             }
@@ -4186,7 +4276,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
                     return true;
                 }
             }
-            this.flushBlockBreakPrediction();
+            this.resolveBlockBreakPrediction();
             if (!this.loggedIn || this.level != owner) {
                 return true;
             }
@@ -4210,6 +4300,7 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             if (this.closeIfRequested()) {
                 return true;
             }
+            this.resolveBlockBreakPrediction();
 
             if (this.motionX != 0 || this.motionY != 0 || this.motionZ != 0) {
                 if (!this.motionSent) this.setMotion(new Vector3(motionX, motionY, motionZ));
@@ -4297,8 +4388,18 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             if (!this.isSleeping()) {
                 this.timeSinceRest++;
             }
-            if (!blockBreakTicked && !this.server.getSettings().miscSettings().overrideServerAuthBlockBreaking()) {
-                onBlockBreakContinue(breakingBlock, breakingBlockFace);
+            if (!this.server.getSettings().miscSettings().overrideServerAuthBlockBreaking()) {
+                if (!blockBreakTicked) {
+                    this.onBlockBreakContinue(this.breakingBlock, this.breakingBlockFace);
+                }
+                if (this.blockBreakCooldownLevel != null && this.loggedIn && this.level == owner) {
+                    // Apply this tick's input before resuming, and count progress from the next tick.
+                    this.resumeContinuousBlockBreak(currentTick);
+                    if (!this.loggedIn || this.level != owner) {
+                        return true;
+                    }
+                    this.resolveBlockBreakPrediction();
+                }
             }
 
             // Reset move status
@@ -7054,6 +7155,10 @@ public class Player extends EntityHuman implements CommandSender, ChunkLoader, I
             this.stopTrackedBlockBreak();
         }
         if (super.switchLevel(level)) {
+            if (oldLevel != level) {
+                this.clearBlockBreakCooldown();
+                this.pendingBlockBreakPrediction = null;
+            }
             this.clientMovements.clear();
             Position spawn = level.getSpawnLocation();
             final SetSpawnPositionPacket packet = new SetSpawnPositionPacket();

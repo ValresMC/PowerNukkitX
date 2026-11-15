@@ -1,6 +1,7 @@
 package org.powernukkitx.scheduler;
 
 import org.powernukkitx.block.Block;
+import org.powernukkitx.block.BlockID;
 import org.powernukkitx.level.Level;
 import org.powernukkitx.math.AxisAlignedBB;
 import org.powernukkitx.math.Vector3;
@@ -24,16 +25,60 @@ final class ScheduledBlockUpdateQueue {
     private final PriorityQueue<ScheduledBlockUpdate> pending = new PriorityQueue<>();
     private final ArrayList<ScheduledBlockUpdate> current = new ArrayList<>();
     private final PriorityQueue<ScheduledBlockUpdate> deferred = new PriorityQueue<>();
+    private final boolean coalesceLavaUpdates;
     private long storageChanges;
     private long persistedStorageChanges;
 
-    synchronized void add(ScheduledBlockUpdate update) {
-        pending.add(update);
-        storageChanges++;
+    ScheduledBlockUpdateQueue(boolean coalesceLavaUpdates) {
+        this.coalesceLavaUpdates = coalesceLavaUpdates;
     }
 
-    synchronized void addLoaded(ScheduledBlockUpdate update) {
+    synchronized boolean add(ScheduledBlockUpdate update) {
+        return addPending(update, false);
+    }
+
+    synchronized boolean addLoaded(ScheduledBlockUpdate update) {
+        long previousStorageChanges = storageChanges;
+        addPending(update, true);
+        return storageChanges != previousStorageChanges;
+    }
+
+    private boolean addPending(ScheduledBlockUpdate update, boolean loaded) {
+        ScheduledBlockUpdate queued = findPendingLavaUpdate(update);
+        if (queued != null) {
+            if (loaded) {
+                storageChanges++;
+            }
+            if (Long.compareUnsigned(queued.targetTick, update.targetTick) <= 0) {
+                return false;
+            }
+            pending.remove(queued);
+        }
+
         pending.add(update);
+        if (!loaded) {
+            storageChanges++;
+        }
+        return true;
+    }
+
+    private ScheduledBlockUpdate findPendingLavaUpdate(ScheduledBlockUpdate update) {
+        if (!coalesceLavaUpdates || !update.checkBlockWhenUpdate || update.order != 0) {
+            return null;
+        }
+        String blockId = update.blockState.getIdentifier();
+        if (!BlockID.LAVA.equals(blockId) && !BlockID.FLOWING_LAVA.equals(blockId)) {
+            return null;
+        }
+
+        // An update in the active batch may schedule the next flow itself.
+        for (ScheduledBlockUpdate queued : pending) {
+            if (queued.x == update.x && queued.y == update.y && queued.z == update.z && queued.layer == update.layer
+                    && queued.checkBlockWhenUpdate && queued.order == 0 && blockId.equals(queued.blockState.getIdentifier())) {
+                return queued;
+            }
+        }
+        return null;
     }
 
     synchronized void markLoadedChanges() {
@@ -41,7 +86,7 @@ final class ScheduledBlockUpdateQueue {
     }
 
     synchronized void requeue(ScheduledBlockUpdate update, long targetTick) {
-        pending.add(new ScheduledBlockUpdate(
+        addPending(new ScheduledBlockUpdate(
                 update.x,
                 update.y,
                 update.z,
@@ -50,8 +95,7 @@ final class ScheduledBlockUpdateQueue {
                 targetTick,
                 update.blockState,
                 update.checkBlockWhenUpdate
-        ));
-        storageChanges++;
+        ), false);
     }
 
     synchronized boolean isEmpty() {

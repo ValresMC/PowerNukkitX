@@ -20,7 +20,7 @@ public class RandomBlockUpdateScheduler {
     private static final int LIVE_AVAILABILITY_RADIUS = 8;
 
     private final IChunk chunk;
-    private final ScheduledBlockUpdateQueue updates = new ScheduledBlockUpdateQueue();
+    private final ScheduledBlockUpdateQueue updates = new ScheduledBlockUpdateQueue(false);
     private volatile long lastTick;
 
     /**

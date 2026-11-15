@@ -18,7 +18,7 @@ public class BlockUpdateScheduler {
     private static final int LIVE_AVAILABILITY_RADIUS = 8;
 
     private final IChunk chunk;
-    private final ScheduledBlockUpdateQueue updates = new ScheduledBlockUpdateQueue();
+    private final ScheduledBlockUpdateQueue updates = new ScheduledBlockUpdateQueue(true);
     private volatile long lastTick;
 
     public BlockUpdateScheduler(IChunk chunk, long currentTick) {
@@ -159,12 +159,20 @@ public class BlockUpdateScheduler {
     }
 
     /**
-     * Adds one scheduled update without implicit queue-level deduplication.
+     * Schedules a block update. For ordinary lava updates at the same position, layer, and block ID,
+     * the queue keeps the earliest tick. Ordinary updates use zero priority and validate the target block.
+     *
+     * @param block expected block
+     * @param pos position to update
+     * @param targetTick earliest tick at which the update can run
+     * @param order update priority within the tick
+     * @param checkBlockWhenUpdate whether the current block must match the expected block ID
      */
     public void add(Block block, Vector3 pos, long targetTick, int order, boolean checkBlockWhenUpdate) {
         long time = Math.max(targetTick, lastTick + 1);
-        updates.add(ScheduledBlockUpdate.from(block, pos, time, order, checkBlockWhenUpdate));
-        chunk.setChanged(true);
+        if (updates.add(ScheduledBlockUpdate.from(block, pos, time, order, checkBlockWhenUpdate))) {
+            chunk.setChanged(true);
+        }
     }
 
     void add(
@@ -178,20 +186,35 @@ public class BlockUpdateScheduler {
             boolean checkBlockWhenUpdate
     ) {
         long time = Math.max(targetTick, lastTick + 1);
-        updates.add(new ScheduledBlockUpdate(
+        if (updates.add(new ScheduledBlockUpdate(
                 x, y, z, layer, order, time, blockState, checkBlockWhenUpdate
-        ));
-        chunk.setChanged(true);
-    }
-
-    public void add(BlockUpdateEntry entry) {
-        long time = Math.max(entry.delay, lastTick + 1);
-        updates.add(ScheduledBlockUpdate.from(entry, time));
-        chunk.setChanged(true);
+        ))) {
+            chunk.setChanged(true);
+        }
     }
 
     /**
-     * Restores one persisted update without marking the queue dirty.
+     * Schedules the entry with the same lava coalescing as {@link #add(Block, Vector3, long, int, boolean)}.
+     *
+     * @param entry update to schedule
+     */
+    public void add(BlockUpdateEntry entry) {
+        long time = Math.max(entry.delay, lastTick + 1);
+        if (updates.add(ScheduledBlockUpdate.from(entry, time))) {
+            chunk.setChanged(true);
+        }
+    }
+
+    /**
+     * Restores a persisted update and marks the queue dirty if a duplicate lava tick was removed.
+     *
+     * @param block expected block and layer
+     * @param x block X coordinate
+     * @param y block Y coordinate
+     * @param z block Z coordinate
+     * @param targetTick earliest tick at which the update can run
+     * @param order update priority within the tick
+     * @param checkBlockWhenUpdate whether the current block must match the expected block ID
      */
     public void addLoaded(
             Block block,
@@ -202,9 +225,11 @@ public class BlockUpdateScheduler {
             int order,
             boolean checkBlockWhenUpdate
     ) {
-        updates.addLoaded(new ScheduledBlockUpdate(
+        if (updates.addLoaded(new ScheduledBlockUpdate(
                 x, y, z, block.layer, order, targetTick, block.getBlockState(), checkBlockWhenUpdate
-        ));
+        ))) {
+            chunk.setChanged(true);
+        }
     }
 
     /**
