@@ -18,7 +18,9 @@ final class ChunkHeightMap {
     private ChunkHeightMap() {}
 
     static int cellMask(ChunkSection section, int x, int localY, int z) {
-        return cellMask(section.getBlockState(x, localY, z, 0), section.getBlockState(x, localY, z, 1));
+        int mask = stateMask(section.getBlockState(x, localY, z, 0), true);
+        if (mask == BOTH) return BOTH;
+        return mask | stateMask(section.getBlockState(x, localY, z, 1), false);
     }
 
     static int cellMaskWithState(ChunkSection section, int x, int localY, int z, int layer, BlockState state) {

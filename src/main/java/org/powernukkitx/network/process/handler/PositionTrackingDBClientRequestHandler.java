@@ -23,6 +23,9 @@ public class PositionTrackingDBClientRequestHandler implements PacketHandler<Pos
     @Override
     public void handle(PositionTrackingDBClientRequestPacket packet, PlayerSessionHolder holder, Server server) {
         PlayerHandle playerHandle = holder.getPlayerHandle();
+        if (packet.getTrackingId() < 0 || !playerHandle.packetRateLimiter.tryWorldInteraction()) {
+            return;
+        }
         Player player = playerHandle.player;
         try {
             PositionTracking positionTracking = player.getServer().getPositionTrackingService().startTracking(player, packet.getTrackingId(), true);

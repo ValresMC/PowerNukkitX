@@ -20,6 +20,7 @@ public enum BitArrayVersion {
     V0(0, 0, V1);
 
     private static final BitArrayVersion[] VALUES = values();
+    private static final BitArray SINGLETON = new SingletonBitArray();
 
     public final byte bits;
     public final byte entriesPerWord;
@@ -34,7 +35,7 @@ public enum BitArrayVersion {
     }
 
     public static BitArrayVersion get(int version, boolean read) {
-        for (BitArrayVersion ver : values())
+        for (BitArrayVersion ver : VALUES)
             if ((!read && ver.entriesPerWord <= version) || (read && ver.bits == version))
                 return ver;
 
@@ -56,15 +57,29 @@ public enum BitArrayVersion {
         return NukkitMath.ceilFloat((float) size / this.entriesPerWord);
     }
 
+    /**
+     * Returns a zero-filled array for the requested cells, or shared immutable storage for V0.
+     *
+     * @param size number of cells
+     * @return bit array with every cell initially set to zero
+     */
     public BitArray createArray(int size) {
+        if (this == V0) return SINGLETON;
         return this.createArray(size, new int[this.getWordsForSize(size)]);
     }
 
+    /**
+     * Wraps packed words without copying them. V0 ignores the words and uses immutable storage.
+     *
+     * @param size number of cells
+     * @param words packed cells, ignored for V0
+     * @return bit array representing the supplied cells
+     */
     public BitArray createArray(int size, int[] words) {
         if (this == V3 || this == V5 || this == V6)
             return new PaddedBitArray(this, size, words);
         else if (this == V0)
-            return new SingletonBitArray();
+            return SINGLETON;
         else
             return new Pow2BitArray(this, size, words);
     }

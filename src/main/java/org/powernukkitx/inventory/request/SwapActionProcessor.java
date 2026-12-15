@@ -13,6 +13,8 @@ import org.cloudburstmc.protocol.bedrock.data.inventory.itemstack.request.action
 import org.cloudburstmc.protocol.bedrock.data.inventory.itemstack.request.action.SwapAction;
 import org.cloudburstmc.protocol.bedrock.data.inventory.itemstack.response.ItemStackResponseContainerInfo;
 import org.cloudburstmc.protocol.bedrock.data.inventory.itemstack.response.ItemStackResponseSlotInfo;
+import org.powernukkitx.event.inventory.FurnaceExtractEvent;
+import org.powernukkitx.inventory.SmeltingInventory;
 
 import java.util.List;
 
@@ -58,6 +60,16 @@ public class SwapActionProcessor implements ItemStackRequestActionProcessor<Swap
 
         var sourceItem = source.getItem(sourceSlot);
         var destinationItem = destination.getItem(destinationSlot);
+        boolean sourceIsResult = source instanceof SmeltingInventory
+            && sourceSlot == SmeltingInventory.SLOT_RESULT;
+        boolean destinationIsResult = destination instanceof SmeltingInventory
+            && destinationSlot == SmeltingInventory.SLOT_RESULT;
+
+        if ((sourceIsResult && !destinationItem.isNull())
+            || (destinationIsResult && !sourceItem.isNull())) {
+            return context.error();
+        }
+
         if (sourceItem.isNull() && destinationItem.isNull()) {
             log.warn("cannot swap two empty slots!");
             return context.error();
@@ -76,6 +88,15 @@ public class SwapActionProcessor implements ItemStackRequestActionProcessor<Swap
         if (!source.setItem(sourceSlot, destinationItem, false)) {
             destination.setItem(destinationSlot, destinationItem, false);
             return context.error();
+        }
+        if (sourceIsResult && !sourceItem.isNull()) {
+            player.getServer().getPluginManager().callEvent(
+                new FurnaceExtractEvent(player, sourceItem.getId(), sourceItem.getCount())
+            );
+        } else if (destinationIsResult && !destinationItem.isNull()) {
+            player.getServer().getPluginManager().callEvent(
+                new FurnaceExtractEvent(player, destinationItem.getId(), destinationItem.getCount())
+            );
         }
         return context.success(List.of(
             new ItemStackResponseContainerInfo(

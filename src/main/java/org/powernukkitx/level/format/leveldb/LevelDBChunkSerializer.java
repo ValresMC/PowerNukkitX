@@ -52,6 +52,8 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -197,24 +199,11 @@ public class LevelDBChunkSerializer {
     }
 
     private void rebuildBiomeState(Palette<Integer>[] biomeSections, BiomeState biomeState) {
-        var biomeIds = new IntOpenHashSet();
-
+        final var biomeIds = new IntOpenHashSet(4);
+        final Predicate<Integer> trackedBiome = id -> !biomeIds.contains(id.intValue()) && BiomeState.isTrackedBiome(id);
+        final Consumer<Integer> recordBiome = id -> biomeIds.add(id.intValue());
         for (Palette<Integer> biomeSection : biomeSections) {
-            if (biomeSection.isEmpty()) {
-                biomeIds.add(biomeSection.get(0));
-                continue;
-            }
-
-            for (int index = 0; index < ChunkSection.SIZE; index++) {
-                biomeIds.add(biomeSection.get(index));
-            }
-        }
-
-        var iterator = biomeIds.iterator();
-        while (iterator.hasNext()) {
-            if (!BiomeState.isTrackedBiome(iterator.nextInt())) {
-                iterator.remove();
-            }
+            biomeSection.forEachUsedValue(trackedBiome, recordBiome);
         }
 
         biomeState.retainTrackedBiomes(biomeIds);
@@ -348,9 +337,8 @@ public class LevelDBChunkSerializer {
         for (int ySection = minSectionY; ySection <= dimensionInfo.getMaxSectionY(); ySection++) {
             byte[] bytes = db.get(LevelDBKeyUtil.CHUNK_SECTION_PREFIX.getKey(builder.getChunkX(), builder.getChunkZ(), ySection, dimensionInfo));
             if (bytes != null) {
-                ByteBuf byteBuf = ByteBufAllocator.DEFAULT.ioBuffer();
+                ByteBuf byteBuf = Unpooled.wrappedBuffer(bytes);
                 try {
-                    byteBuf.writeBytes(bytes);
                     byte subChunkVersion = byteBuf.readByte();
                     int layers = 2;
                     switch (subChunkVersion) {
@@ -369,7 +357,7 @@ public class LevelDBChunkSerializer {
                             } else {
                                 BlockPalette[] palettes = new BlockPalette[layers];
                                 for (int i = 0; i < layers; i++) {
-                                    palettes[i] = new BlockPalette(BlockAir.STATE, new ReferenceArrayList<>(16), BitArrayVersion.V2);
+                                    palettes[i] = new BlockPalette(BlockAir.STATE, new ReferenceArrayList<>(16), BitArrayVersion.V0);
                                 }
                                 section = new ChunkSection((byte) ySection, palettes, biomePalette);
                             }
@@ -396,8 +384,8 @@ public class LevelDBChunkSerializer {
                     byteBuf.release();
                 }
             }
-            builder.sections(sections);
         }
+        builder.sections(sections);
     }
 
     //write biomeAndHeight
@@ -474,12 +462,13 @@ public class LevelDBChunkSerializer {
                     read++;
                 }
 
-                for (int i = read; i < sectionCount; i++) {
-                    if (lastPalette != null) {
+                if (lastPalette != null) {
+                    for (int i = read; i < sectionCount; i++) {
                         lastPalette.copyTo(biomeSections[i]);
-                    } else {
-                        biomeSections[i] = new Palette<>(BiomeID.PLAINS, BitArrayVersion.V0);
                     }
+                } else if (read < sectionCount) {
+                    // Only the first palette could have been modified by the failed read.
+                    biomeSections[read] = new Palette<>(BiomeID.PLAINS, BitArrayVersion.V0);
                 }
 
                 return;

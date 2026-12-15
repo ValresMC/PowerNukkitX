@@ -210,6 +210,20 @@ public final class SubChunkLightData {
     }
 
     /**
+     * Sets every cell to zero block light and drops the explicit storage. Readers can use the
+     * implicit zero light immediately after this returns.
+     */
+    public void clearBlockLight() {
+        if (blockLight == null) return;
+        long stamp = lock.writeLock();
+        try {
+            blockLight = null;
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
+    /**
      * Returns whether sky light is implicitly maximum.
      * @return the requested value
      */
@@ -355,13 +369,13 @@ public final class SubChunkLightData {
             }
         }
 
+        if (allZero) {
+            clearBlockLight();
+            return;
+        }
+
         long stamp = lock.writeLock();
         try {
-            if (allZero) {
-                blockLight = null;
-                return;
-            }
-
             blockLight = new NibbleArray(pack(source));
         } finally {
             lock.unlockWrite(stamp);

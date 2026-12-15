@@ -5,6 +5,9 @@ import org.powernukkitx.level.format.ChunkSection;
 import org.powernukkitx.level.format.bitarray.BitArray;
 import org.powernukkitx.level.format.bitarray.BitArrayVersion;
 
+import java.util.HashSet;
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -28,6 +31,46 @@ public class PaletteResizeTest {
         assertResize(palette, expectedValues, 32, BitArrayVersion.V6);
         assertResize(palette, expectedValues, 64, BitArrayVersion.V8);
         assertResize(palette, expectedValues, 256, BitArrayVersion.V16);
+    }
+
+    @Test
+    void visitsOnlyMatchingValuesUsedInEveryBitArrayVersion() {
+        for (BitArrayVersion version : BitArrayVersion.values()) {
+            Palette<Integer> palette = new Palette<>(0, version);
+            int highest = Math.min(version.maxEntryValue, 70);
+            for (int value = 1; value <= highest; value++) {
+                palette.set(value, value);
+            }
+            for (int value = 1; value < highest; value += 3) {
+                palette.set(value, 0);
+            }
+            palette.set(highest, 0);
+            palette.set(ChunkSection.SIZE - 1, highest);
+
+            Set<Integer> expected = new HashSet<>();
+            for (int index = 0; index < ChunkSection.SIZE; index++) {
+                int value = palette.get(index);
+                if (value % 3 != 2) expected.add(value);
+            }
+            Set<Integer> actual = new HashSet<>();
+            palette.forEachUsedValue(value -> value % 3 != 2, value -> {
+                if (!actual.add(value)) throw new AssertionError("Duplicate value " + value);
+            });
+            assertEquals(expected, actual, version.name());
+        }
+    }
+
+    @Test
+    void anOutOfRangeIndexUsesTheFirstValue() {
+        Palette<Integer> palette = new Palette<>(10, BitArrayVersion.V2);
+        palette.set(0, 20);
+        for (int index = 1; index < ChunkSection.SIZE; index++) {
+            palette.bitArray.set(index, 3);
+        }
+
+        Set<Integer> used = new HashSet<>();
+        palette.forEachUsedValue(value -> true, used::add);
+        assertEquals(Set.of(10, 20), used);
     }
 
     private static void assertResize(

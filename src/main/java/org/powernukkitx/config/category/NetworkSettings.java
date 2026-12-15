@@ -56,6 +56,9 @@ public class NetworkSettings extends OkaeriConfig {
     boolean networkEncryption = true;
     @Comment("pnx.settings.network.logintime")
     boolean checkLoginTime = false;
+    /** Maximum time to send a login before authentication. A non-positive value disables the deadline. */
+    @Comment("pnx.settings.network.logintimeout")
+    int loginTimeoutSeconds = 30;
     @Comment("pnx.settings.network.maxpendinglogins")
     int maxPendingLogins = 0;
     @Comment("pnx.settings.network.maxpendingloginsperaddress")

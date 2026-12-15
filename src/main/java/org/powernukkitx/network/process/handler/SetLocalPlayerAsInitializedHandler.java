@@ -9,10 +9,24 @@ import org.cloudburstmc.protocol.bedrock.packet.SetLocalPlayerAsInitializedPacke
  * @author Kaooot
  */
 public class SetLocalPlayerAsInitializedHandler implements PacketHandler<SetLocalPlayerAsInitializedPacket> {
-
     @Override
     public void handle(SetLocalPlayerAsInitializedPacket packet, PlayerSessionHolder holder, Server server) {
-        holder.getPlayer().onPlayerLocallyInitialized();
-        holder.getPlayer().scheduleUpdate();
+        Runnable initialize = () -> {
+            var player = holder.getPlayer();
+            if (holder.isDisconnected() || player == null || !player.isOnline()) {
+                return;
+            }
+
+            player.onPlayerLocallyInitialized();
+            if (player.isOnline()) {
+                player.scheduleUpdate();
+            }
+        };
+
+        if (server.isPrimaryThread()) {
+            initialize.run();
+        } else {
+            server.getScheduler().scheduleTask(initialize);
+        }
     }
 }

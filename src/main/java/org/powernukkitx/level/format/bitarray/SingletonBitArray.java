@@ -40,8 +40,9 @@ public record SingletonBitArray() implements BitArray {
         return BitArrayVersion.V0;
     }
 
+    /** @return this immutable bit array */
     @Override
     public SingletonBitArray copy() {
-        return new SingletonBitArray();
+        return this;
     }
 }

@@ -26,33 +26,13 @@ public final class PlayerFixture {
     private PlayerFixture() {
     }
 
-    // Cloudburst's IdentityData/IdentityClaims have package-private constructors and no
-    // public factory, so reflection is the only way to build a test identity without a
-    // real network login. This is intentional test-only scaffolding.
-    @SuppressWarnings("PMD.AvoidAccessibilityAlteration")
     public static synchronized TestPlayer get() {
         if (player != null) {
             return player;
         }
         ServerMockFixture.boot();
         try {
-            Class<?> idDataClass = Class.forName("org.cloudburstmc.protocol.bedrock.util.ChainValidationResult$IdentityData");
-            Constructor<?> idDataCtor = idDataClass.getDeclaredConstructor(
-                    String.class, UUID.class, String.class, String.class, String.class);
-            idDataCtor.setAccessible(true);
-            Object idData = idDataCtor.newInstance("test", UUID.randomUUID(), "1234567890", "titleId", "mcId");
-
-            Class<?> idClaimsClass = Class.forName("org.cloudburstmc.protocol.bedrock.util.ChainValidationResult$IdentityClaims");
-            Constructor<?> idClaimsCtor = idClaimsClass.getDeclaredConstructor(idDataClass, String.class);
-            idClaimsCtor.setAccessible(true);
-            ChainValidationResult.IdentityClaims identityClaims =
-                    (ChainValidationResult.IdentityClaims) idClaimsCtor.newInstance(idData, "pubkey");
-
-            ClientChainData chainData = mock(ClientChainData.class);
-            org.cloudburstmc.protocol.bedrock.data.skin.Skin cloudburstSkin =
-                    mock(org.cloudburstmc.protocol.bedrock.data.skin.Skin.class);
-
-            Player.PlayerInfo info = new Player.PlayerInfo(identityClaims, chainData, cloudburstSkin, false);
+            Player.PlayerInfo info = loginInfo("test", "1234567890", true);
 
             BedrockServerSession session = mock(BedrockServerSession.class);
             doReturn(new InetSocketAddress("127.0.0.1", 19132)).when(session).getSocketAddress();
@@ -67,5 +47,29 @@ public final class PlayerFixture {
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    // Cloudburst's IdentityData/IdentityClaims have package-private constructors and no
+    // public factory, so reflection is the only way to build a test identity without a
+    // real network login. This is intentional test-only scaffolding.
+    @SuppressWarnings("PMD.AvoidAccessibilityAlteration")
+    static Player.PlayerInfo loginInfo(String name, String xuid, boolean xboxAuth) throws ReflectiveOperationException {
+        Class<?> idDataClass = Class.forName("org.cloudburstmc.protocol.bedrock.util.ChainValidationResult$IdentityData");
+        Constructor<?> idDataCtor = idDataClass.getDeclaredConstructor(
+                String.class, UUID.class, String.class, String.class, String.class);
+        idDataCtor.setAccessible(true);
+        Object idData = idDataCtor.newInstance(name, UUID.randomUUID(), xuid, "titleId", "mcId");
+
+        Class<?> idClaimsClass = Class.forName("org.cloudburstmc.protocol.bedrock.util.ChainValidationResult$IdentityClaims");
+        Constructor<?> idClaimsCtor = idClaimsClass.getDeclaredConstructor(idDataClass, String.class);
+        idClaimsCtor.setAccessible(true);
+        ChainValidationResult.IdentityClaims identityClaims =
+                (ChainValidationResult.IdentityClaims) idClaimsCtor.newInstance(idData, "pubkey");
+
+        ClientChainData chainData = mock(ClientChainData.class);
+        org.cloudburstmc.protocol.bedrock.data.skin.Skin cloudburstSkin =
+                mock(org.cloudburstmc.protocol.bedrock.data.skin.Skin.class);
+
+        return new Player.PlayerInfo(identityClaims, chainData, cloudburstSkin, xboxAuth);
     }
 }

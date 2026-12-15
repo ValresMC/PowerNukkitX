@@ -20,8 +20,9 @@ public final class InitialSubChunkLighter {
     private static final byte SKY_ZERO = 1;
     private static final byte SKY_MAX = 2;
     private static final byte SKY_EXPLICIT = 3;
-    private static final byte[] ZERO_PROPERTIES = new byte[ChunkSection.SIZE];
+    private static final byte[] ZERO_CELLS = new byte[ChunkSection.SIZE];
     private static final int WORK_ITEM_COUNT = 3 * 4 * 4 * ChunkSection.SIZE;
+    private static final int WORK_WORD_COUNT = (WORK_ITEM_COUNT + 63) >>> 6;
     private static final long[] OUTER_EDGE_TO_DO = createOuterEdgeToDo();
     private static final int[] NEIGHBOR_DELTAS = {
         SubChunkLightIndex.NEGATIVE_X,
@@ -40,8 +41,8 @@ public final class InitialSubChunkLighter {
     private final IntWorkQueue[] skySourceQueues = createQueues();
     private final IntWorkQueue[] skyPropagationQueues = createQueues();
     private final IntWorkQueue[] blockAdditionQueues = createQueues();
-    private final long[] skyToDo = new long[(WORK_ITEM_COUNT + 63) >>> 6];
-    private final long[] blockToDo = new long[(WORK_ITEM_COUNT + 63) >>> 6];
+    private long[] skyToDo;
+    private long[] blockToDo;
     private int skySourcePendingMask;
     private int skyPropagationPendingMask;
     private int blockPendingMask;
@@ -147,8 +148,7 @@ public final class InitialSubChunkLighter {
     }
 
     private void clearWorkState() {
-        System.arraycopy(OUTER_EDGE_TO_DO, 0, skyToDo, 0, skyToDo.length);
-        Arrays.fill(blockToDo, 0L);
+        if (blockToDo != null) Arrays.fill(blockToDo, 0L);
         skySourcePendingMask = 0;
         skyPropagationPendingMask = 0;
         blockPendingMask = 0;
@@ -164,20 +164,20 @@ public final class InitialSubChunkLighter {
         center.loadSkyIfNeeded();
         byte[] centerSky = center.skyMode == SKY_EXPLICIT ? center.skyLight : null;
         for (int cellIndex = 0; cellIndex < ChunkSection.SIZE; cellIndex++) {
+            int emission = centerProperties[cellIndex] & 0x0f;
+            int skyLight = centerSky == null ? 0 : centerSky[cellIndex] & 0xff;
+            if (emission == 0 && skyLight <= 1) continue;
+
             int localX = cellIndex >>> 8 & 0x0f;
             int localZ = cellIndex >>> 4 & 0x0f;
             int localY = cellIndex & 0x0f;
-            int properties = centerProperties[cellIndex] & 0xff;
-            int emission = properties & 0x0f;
-            int skyLight = centerSky == null ? 0 : centerSky[cellIndex] & 0xff;
-            boolean queueSky = centerSky != null && canSpreadSkyInsideCenter(centerSky, cellIndex, localX, localY, localZ, skyLight);
+            boolean queueSky = skyLight > 1 && canSpreadSkyInsideCenter(centerSky, cellIndex, localX, localY, localZ, skyLight);
             if (emission <= 0 && !queueSky) continue;
 
             int index = SubChunkLightIndex.pack(CENTER, CENTER, CENTER, localX, localY, localZ);
             if (emission > 0) {
-                center.blockLight[cellIndex] = (byte) emission;
-                center.dirtyBlock = true;
-                queueBlockAddition(index);
+                center.setBlockLight(cellIndex, emission);
+                queueBlockAdditionResolved(index, emission);
             }
 
             if (queueSky) {
@@ -259,7 +259,7 @@ public final class InitialSubChunkLighter {
             queueSkySource(neighborIndex, neighborSky);
         }
 
-        int centerBlock = center.blockLight[centerCellIndex] & 0xff;
+        int centerBlock = center.getBlockLight(centerCellIndex);
         int neighborBlock = ensureIntrinsicEmissionResolved(neighbor, neighborCellIndex);
         if (centerBlock > neighborBlock) {
             queueBlockAdditionResolved(centerIndex, centerBlock);
@@ -269,37 +269,19 @@ public final class InitialSubChunkLighter {
     }
 
     private int ensureIntrinsicEmissionResolved(Slot slot, int cellIndex) {
-        slot.ensureBlockLoaded();
-        int current = slot.blockLight[cellIndex] & 0xff;
-        byte[] properties = slot.properties;
-        if (properties == null) {
-            properties = slot.getProperties();
-        }
-
-        int emission = properties[cellIndex] & 0x0f;
+        int current = slot.getBlockLight(cellIndex);
+        int emission = slot.getProperties()[cellIndex] & 0x0f;
         if (emission > current) {
-            slot.blockLight[cellIndex] = (byte) emission;
-            slot.dirtyBlock = true;
+            slot.setBlockLight(cellIndex, emission);
             current = emission;
         }
 
         return current;
     }
 
-    private void queueBlockAddition(int index) {
-        if (!isAvailable(index)) return;
-
-        int light = getBlockLight(index);
-        if (light <= 0) return;
-
-        if (!markToDo(blockToDo, index)) return;
-
-        blockAdditionQueues[light].enqueue(index);
-        blockPendingMask |= 1 << light;
-    }
-
     private void queueBlockAdditionResolved(int index, int light) {
         if (light <= 0) return;
+        if (blockToDo == null) blockToDo = new long[WORK_WORD_COUNT];
         if (!markToDo(blockToDo, index)) return;
 
         blockAdditionQueues[light].enqueue(index);
@@ -314,6 +296,13 @@ public final class InitialSubChunkLighter {
     }
 
     private void processSkyAddition() {
+        if ((skySourcePendingMask | skyPropagationPendingMask) == 0) return;
+        if (skyToDo == null) {
+            skyToDo = OUTER_EDGE_TO_DO.clone();
+        } else {
+            System.arraycopy(OUTER_EDGE_TO_DO, 0, skyToDo, 0, WORK_WORD_COUNT);
+        }
+
         while ((skySourcePendingMask | skyPropagationPendingMask) != 0) {
             int pendingMask = skySourcePendingMask | skyPropagationPendingMask;
             int light = 31 - Integer.numberOfLeadingZeros(pendingMask);
@@ -438,12 +427,7 @@ public final class InitialSubChunkLighter {
         int current = slot.getSkyLight(cellIndex);
         if (current >= maximumCandidate) return;
 
-        byte[] properties = slot.properties;
-        if (properties == null) {
-            properties = slot.getProperties();
-        }
-
-        int filter = (properties[cellIndex] & 0xff) >>> 4;
+        int filter = (slot.getProperties()[cellIndex] & 0xff) >>> 4;
         int candidate = filter < 1 ? maximumCandidate : sourceLight - filter;
         if (candidate <= current) return;
 
@@ -459,11 +443,11 @@ public final class InitialSubChunkLighter {
             while (!queue.isEmpty()) {
                 int index = queue.dequeue();
                 clearToDo(blockToDo, index);
-                if (!isAvailable(index)) continue;
+                Slot slot = slots[slotIndex(index)];
 
-                int currentLight = getBlockLight(index);
+                int currentLight = slot.getBlockLight(SubChunkLightIndex.cellIndex(index));
                 if (currentLight != light) {
-                    if (currentLight > 0) queueBlockAddition(index);
+                    queueBlockAdditionResolved(index, currentLight);
                     continue;
                 }
 
@@ -477,74 +461,18 @@ public final class InitialSubChunkLighter {
     private void spreadBlockLight(int sourceIndex, int sourceLight) {
         for (int delta : NEIGHBOR_DELTAS) {
             int neighborIndex = sourceIndex + delta;
-            if (!isAvailable(neighborIndex)) continue;
+            if (!SubChunkLightIndex.isInterior(neighborIndex)) continue;
+            Slot neighbor = slots[slotIndex(neighborIndex)];
+            if (!neighbor.available) continue;
 
-            int candidate = sourceLight - attenuation(getFilter(neighborIndex));
-            int emission = getEmission(neighborIndex);
-            if (emission > candidate) {
-                candidate = emission;
-            }
+            int cellIndex = SubChunkLightIndex.cellIndex(neighborIndex);
+            int properties = neighbor.getProperties()[cellIndex] & 0xff;
+            int candidate = Math.max(sourceLight - attenuation(properties >>> 4), properties & 0x0f);
+            if (candidate <= 0 || candidate <= neighbor.getBlockLight(cellIndex)) continue;
 
-            if (candidate <= 0) continue;
-
-            int current = getBlockLight(neighborIndex);
-            if (candidate <= current) continue;
-
-            setBlockLight(neighborIndex, candidate);
-            queueBlockAddition(neighborIndex);
+            neighbor.setBlockLight(cellIndex, candidate);
+            queueBlockAdditionResolved(neighborIndex, candidate);
         }
-    }
-
-    private boolean isAvailable(int index) {
-        if (!SubChunkLightIndex.isInterior(index)) return false;
-
-        Slot slot = getSlot(index);
-        return slot != null && slot.available;
-    }
-
-    private int getFilter(int index) {
-        Slot slot = getSlot(index);
-        if (slot == null || !slot.available) return 15;
-
-        byte[] properties = slot.properties;
-        if (properties == null) {
-            properties = slot.getProperties();
-        }
-
-        int value = properties[SubChunkLightIndex.cellIndex(index)] & 0xff;
-        return value >>> 4;
-    }
-
-    private int getEmission(int index) {
-        Slot slot = getSlot(index);
-        if (slot == null || !slot.available) return 0;
-
-        byte[] properties = slot.properties;
-        if (properties == null) {
-            properties = slot.getProperties();
-        }
-
-        return properties[SubChunkLightIndex.cellIndex(index)] & 0x0f;
-    }
-
-    private int getBlockLight(int index) {
-        Slot slot = getSlot(index);
-        if (slot == null || !slot.available) return 0;
-
-        slot.ensureBlockLoaded();
-        return slot.blockLight[SubChunkLightIndex.cellIndex(index)] & 0xff;
-    }
-
-    private void setBlockLight(int index, int light) {
-        Slot slot = getSlot(index);
-        if (slot == null || !slot.available) return;
-
-        slot.ensureBlockLoaded();
-        int cellIndex = SubChunkLightIndex.cellIndex(index);
-        if ((slot.blockLight[cellIndex] & 0xff) == light) return;
-
-        slot.blockLight[cellIndex] = (byte) light;
-        slot.dirtyBlock = true;
     }
 
     private Slot getSlot(int index) {
@@ -589,7 +517,7 @@ public final class InitialSubChunkLighter {
     }
 
     private static long[] createOuterEdgeToDo() {
-        long[] result = new long[(WORK_ITEM_COUNT + 63) >>> 6];
+        long[] result = new long[WORK_WORD_COUNT];
         for (int globalX = 0; globalX < 48; globalX++) {
             for (int globalZ = 0; globalZ < 64; globalZ++) {
                 for (int globalY = 0; globalY < 64; globalY++) {
@@ -614,7 +542,7 @@ public final class InitialSubChunkLighter {
     private static IntWorkQueue[] createQueues() {
         IntWorkQueue[] queues = new IntWorkQueue[MAX_LIGHT + 1];
         for (int light = 0; light <= MAX_LIGHT; light++) {
-            queues[light] = new IntWorkQueue(128);
+            queues[light] = new IntWorkQueue();
         }
 
         return queues;
@@ -628,8 +556,8 @@ public final class InitialSubChunkLighter {
         private byte[] properties;
         private byte[] skyLight;
         private byte[] blockLight;
+        private byte[] blockLightBuffer;
         private byte skyMode = SKY_UNLOADED;
-        private boolean blockLoaded;
         private boolean dirtySky;
         private boolean dirtyBlock;
         private boolean skipSky;
@@ -639,9 +567,9 @@ public final class InitialSubChunkLighter {
             this.sectionY = sectionY;
             this.section = section;
             this.available = chunk != null;
-            this.properties = section == null ? ZERO_PROPERTIES : section.lighting().getCombinedLightPropertiesCache();
+            this.properties = section == null ? ZERO_CELLS : section.lighting().getCombinedLightPropertiesCache();
             this.skyMode = SKY_UNLOADED;
-            this.blockLoaded = false;
+            this.blockLight = null;
             this.dirtySky = false;
             this.dirtyBlock = false;
         }
@@ -713,13 +641,14 @@ public final class InitialSubChunkLighter {
             }
 
             byte[] storage = getOrCreateSkyArray();
-            for (int localZ = 0; localZ < 16; localZ++) {
-                for (int localX = 0; localX < 16; localX++) {
+            Arrays.fill(storage, (byte) 0);
+            for (int localX = 0; localX < 16; localX++) {
+                for (int localZ = 0; localZ < 16; localZ++) {
                     int height = heightMap[localZ << 4 | localX] + minHeight;
-                    for (int localY = 0; localY < 16; localY++) {
-                        int worldY = sectionMinY + localY;
-                        storage[IChunk.index(localX, localY, localZ)] = (byte) (worldY >= height ? 15 : 0);
-                    }
+                    int firstY = Math.max(0, height - sectionMinY);
+                    if (firstY >= 16) continue;
+                    int columnStart = IChunk.index(localX, 0, localZ);
+                    Arrays.fill(storage, columnStart + firstY, columnStart + 16, (byte) MAX_LIGHT);
                 }
             }
 
@@ -760,32 +689,34 @@ public final class InitialSubChunkLighter {
             return skyLight;
         }
 
-        private void ensureBlockLoaded() {
-            if (blockLoaded) return;
-
-            boolean created = false;
+        private int getBlockLight(int cellIndex) {
             if (blockLight == null) {
-                blockLight = new byte[ChunkSection.SIZE];
-                created = true;
+                if (section == null || !section.lighting().hasBlockLightStorage()) {
+                    blockLight = ZERO_CELLS;
+                } else {
+                    blockLight = getOrCreateBlockLightBuffer();
+                    section.lighting().copyBlockLightTo(blockLight);
+                }
             }
+            return blockLight[cellIndex] & 0xff;
+        }
 
-            if (section != null) {
-                section.lighting().copyBlockLightTo(blockLight);
-            } else if (!created) {
-                Arrays.fill(blockLight, (byte) 0);
+        private void setBlockLight(int cellIndex, int light) {
+            if (blockLight == ZERO_CELLS) {
+                if (blockLightBuffer != null) Arrays.fill(blockLightBuffer, (byte) 0);
+                blockLight = getOrCreateBlockLightBuffer();
             }
+            blockLight[cellIndex] = (byte) light;
+            dirtyBlock = true;
+        }
 
-            blockLoaded = true;
+        private byte[] getOrCreateBlockLightBuffer() {
+            if (blockLightBuffer == null) blockLightBuffer = new byte[ChunkSection.SIZE];
+            return blockLightBuffer;
         }
 
         private void clearBlockLight() {
-            if (blockLight == null) {
-                blockLight = new byte[ChunkSection.SIZE];
-            } else {
-                Arrays.fill(blockLight, (byte) 0);
-            }
-
-            blockLoaded = true;
+            blockLight = ZERO_CELLS;
             dirtyBlock = true;
         }
 
@@ -801,7 +732,11 @@ public final class InitialSubChunkLighter {
             if (target == null) return;
 
             if (dirtyBlock) {
-                target.lighting().replaceBlockLightFrom(blockLight);
+                if (blockLight == ZERO_CELLS) {
+                    target.lighting().clearBlockLight();
+                } else {
+                    target.lighting().replaceBlockLightFrom(blockLight);
+                }
             }
 
             if (dirtySky) {
@@ -820,49 +755,44 @@ public final class InitialSubChunkLighter {
     }
 
     private static final class IntWorkQueue {
-        private int[] elements;
-        private int readIndex;
-        private int writeIndex;
-        private IntWorkQueue(int initialCapacity) {
-            elements = new int[Math.max(1, initialCapacity)];
-        }
+        private static final int INITIAL_CAPACITY = 128;
+        private static final int[] EMPTY = new int[0];
+        private int[] elements = EMPTY;
+        private int head;
+        private int size;
 
         private void enqueue(int value) {
-            if (readIndex == writeIndex) {
-                readIndex = 0;
-                writeIndex = 0;
-            }
-
-            if (writeIndex >= elements.length) {
-                compactOrGrow();
-            }
-
-            elements[writeIndex++] = value;
+            if (size == elements.length) grow();
+            elements[(head + size) & (elements.length - 1)] = value;
+            size++;
         }
 
         private int dequeue() {
-            return elements[readIndex++];
+            int value = elements[head];
+            head = (head + 1) & (elements.length - 1);
+            size--;
+            return value;
         }
 
         private boolean isEmpty() {
-            return readIndex >= writeIndex;
+            return size == 0;
         }
 
         private void clear() {
-            readIndex = 0;
-            writeIndex = 0;
+            head = 0;
+            size = 0;
         }
 
-        private void compactOrGrow() {
-            int size = writeIndex - readIndex;
-            if (readIndex > 0) {
-                System.arraycopy(elements, readIndex, elements, 0, size);
-                readIndex = 0;
-                writeIndex = size;
-                return;
+        private void grow() {
+            int capacity = elements.length;
+            int[] expanded = new int[capacity == 0 ? INITIAL_CAPACITY : capacity << 1];
+            if (capacity != 0) {
+                int tail = capacity - head;
+                System.arraycopy(elements, head, expanded, 0, tail);
+                System.arraycopy(elements, 0, expanded, tail, head);
             }
-
-            elements = Arrays.copyOf(elements, elements.length << 1);
+            elements = expanded;
+            head = 0;
         }
     }
 }

@@ -2,6 +2,7 @@ package org.powernukkitx.network.process;
 
 import io.netty.channel.Channel;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.ScheduledFuture;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import lombok.AccessLevel;
 import lombok.Data;
@@ -58,6 +59,7 @@ import java.lang.reflect.Constructor;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -69,7 +71,6 @@ import java.util.WeakHashMap;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -110,6 +111,11 @@ public class PlayerSessionHolder {
 
     private static final long WARN_TIME_INTERVAL_IN_MS = 2000L;
     private static final long DISCONNECT_TIMEOUT_SECONDS = 10L;
+    static final int MAX_SPAWN_BACKLOG = 512;
+
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private ScheduledFuture<?> loginDeadline;
 
     private final Object rateLimitLock = new Object();
     private volatile boolean disconnected = false;
@@ -124,9 +130,15 @@ public class PlayerSessionHolder {
     @Setter(AccessLevel.NONE)
     private Server.PreloadedPlayerData preloadedPlayerData;
 
-    /** Packets that arrived while the player was being created, see {@link #deferUntilSpawned}. */
+    /** The event loop enqueues packets and the owning level thread replays them. */
     @Getter(AccessLevel.NONE)
-    private final Queue<BedrockPacket> spawnBacklog = new ConcurrentLinkedQueue<>();
+    private final Object spawnBacklogLock = new Object();
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private volatile Queue<BedrockPacket> spawnBacklog;
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private boolean drainingSpawnBacklog;
 
     private static volatile ItemRegistryCache itemRegistryCache;
 
@@ -236,6 +248,47 @@ public class PlayerSessionHolder {
 
     private @Nullable InetAddress remoteAddress() {
         return this.session.getSocketAddress() instanceof InetSocketAddress inet ? inet.getAddress() : null;
+    }
+
+    /**
+     * Starts the time limit for receiving the primary client's login. Call once on the session's
+     * event loop, after installing its packet handler.
+     *
+     * @param timeoutSeconds seconds allowed before authentication starts, or a non-positive value to disable the limit
+     */
+    public void startLoginDeadline(int timeoutSeconds) {
+        if (timeoutSeconds <= 0 || this.session.isSubClient() || this.loginDeadline != null) {
+            return;
+        }
+        this.loginDeadline = this.session.getPeer().getChannel().eventLoop().schedule(() -> {
+            this.loginDeadline = null;
+            final SessionState current = this.state;
+            if (this.session.isConnected() && (current == SessionState.INITIAL
+                    || current == SessionState.REQUESTED_NETWORK_SETTINGS || current == SessionState.LOGIN)) {
+                this.session.close("Login timed out");
+            }
+        }, timeoutSeconds, TimeUnit.SECONDS);
+    }
+
+    void cancelLoginDeadline() {
+        final ScheduledFuture<?> deadline = this.loginDeadline;
+        if (deadline != null) {
+            this.loginDeadline = null;
+            deadline.cancel(false);
+        }
+    }
+
+    /**
+     * Publishes a new session state. The transition to authentication runs on the session's
+     * event loop and cancels the deadline before the login can enter the authentication queue.
+     *
+     * @param state new session state
+     */
+    public void setState(SessionState state) {
+        this.state = state;
+        if (state == SessionState.AUTHENTICATING) {
+            this.cancelLoginDeadline();
+        }
     }
 
     public InternalPackManager getInternalPackManager() {
@@ -382,7 +435,7 @@ public class PlayerSessionHolder {
      */
     public void beginSpawn(Server server) {
         this.setState(SessionState.SPAWNING);
-        final UUID uuid = Server.uuidFromXUID(Server.resolveXuid(this.playerInfo, server.getProxyAuthProvider()));
+        final UUID uuid = Server.resolvePlayerUuid(this.playerInfo, server.getProxyAuthProvider());
         server.beginPlayerDataPreload(uuid);
         this.playerDataPreloading.set(true);
         this.session.getPeer().getChannel().closeFuture().addListener(_ -> this.endPlayerDataPreload(server, uuid));
@@ -495,7 +548,7 @@ public class PlayerSessionHolder {
      * packet never overtakes an older one.
      */
     boolean shouldDeferUntilSpawned() {
-        return this.isSpawning() || !this.spawnBacklog.isEmpty();
+        return this.isSpawning() || this.spawnBacklog != null;
     }
 
     /**
@@ -503,15 +556,46 @@ public class PlayerSessionHolder {
      * level thread once the creation is done, in arrival order.
      */
     void deferUntilSpawned(BedrockPacket packet) {
-        this.spawnBacklog.add(packet);
-        // The creation may have finished, and drained the backlog, while this packet was added
-        if (!this.isSpawning()) {
-            final Player created = this.player;
-            if (created != null) {
-                this.scheduleDrain(created.getLevel());
-            } else {
-                this.spawnBacklog.clear();
+        final boolean overflow;
+        final boolean needsDrain;
+        synchronized (this.spawnBacklogLock) {
+            if (this.disconnected || !this.session.isConnected()) {
+                return;
             }
+            final boolean newBacklog = this.spawnBacklog == null;
+            if (newBacklog) {
+                this.spawnBacklog = new ArrayDeque<>();
+            }
+            overflow = this.spawnBacklog.size() >= MAX_SPAWN_BACKLOG;
+            if (overflow) {
+                this.disconnected = true;
+            } else {
+                this.spawnBacklog.add(ReferenceCountUtil.retain(packet));
+            }
+            // The spawn may have finished draining just before this packet was enqueued.
+            needsDrain = newBacklog && !this.isSpawning();
+        }
+        if (overflow) {
+            this.discardSpawnBacklog();
+            this.session.getPeer().close("Too many packets while joining");
+        } else if (needsDrain) {
+            final Player created = this.player;
+            if (created == null) {
+                this.discardSpawnBacklog();
+                return;
+            }
+            this.scheduleDrain(created.getLevel());
+        }
+    }
+
+    void discardSpawnBacklog() {
+        final Queue<BedrockPacket> discarded;
+        synchronized (this.spawnBacklogLock) {
+            discarded = this.spawnBacklog;
+            this.spawnBacklog = null;
+        }
+        if (discarded != null) {
+            discarded.forEach(ReferenceCountUtil::release);
         }
     }
 
@@ -529,24 +613,44 @@ public class PlayerSessionHolder {
      */
     private void drainSpawnBacklog(Level owner) {
         final Player created = this.player;
-        if (created == null || !created.isConnected()
+        if (this.disconnected || created == null || !created.isConnected()
                 || !(this.session.getPacketHandler() instanceof NetworkPacketHandler handler)) {
-            this.spawnBacklog.clear();
+            this.discardSpawnBacklog();
             return;
         }
-        BedrockPacket packet;
-        while ((packet = this.spawnBacklog.peek()) != null) {
-            final Level current = created.getLevel();
-            if (current != owner) {
-                this.scheduleDrain(current);
+        synchronized (this.spawnBacklogLock) {
+            if (this.drainingSpawnBacklog || this.spawnBacklog == null) {
                 return;
             }
-            try {
-                handler.processInbound(packet);
-            } catch (Exception e) {
-                log.error("Error handling packet {} for player {}", packet.getClass().getSimpleName(), created.getName(), e);
-            } finally {
-                this.spawnBacklog.poll();
+            this.drainingSpawnBacklog = true;
+        }
+        try {
+            while (owner == created.getLevel()) {
+                final BedrockPacket packet;
+                synchronized (this.spawnBacklogLock) {
+                    if (this.spawnBacklog == null || (packet = this.spawnBacklog.poll()) == null) {
+                        return;
+                    }
+                }
+                try {
+                    handler.processInbound(packet);
+                } catch (Exception e) {
+                    log.error("Error handling packet {} for player {}", packet.getClass().getSimpleName(), created.getName(), e);
+                } finally {
+                    ReferenceCountUtil.release(packet);
+                }
+            }
+        } finally {
+            final boolean stillPending;
+            synchronized (this.spawnBacklogLock) {
+                this.drainingSpawnBacklog = false;
+                stillPending = this.spawnBacklog != null && !this.spawnBacklog.isEmpty();
+                if (!stillPending) {
+                    this.spawnBacklog = null;
+                }
+            }
+            if (stillPending) {
+                this.scheduleDrain(created.getLevel());
             }
         }
     }

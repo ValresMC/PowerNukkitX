@@ -128,6 +128,8 @@ public class NetworkPacketHandler implements BedrockPacketHandler {
     // client closes the connection
     @Override
     public void onDisconnect(String reason) {
+        this.session.cancelLoginDeadline();
+        this.session.discardSpawnBacklog();
         ClientBlobCacheManager.removeSession(this.session.getSession());
 
         if (this.session.isSpawning()) {

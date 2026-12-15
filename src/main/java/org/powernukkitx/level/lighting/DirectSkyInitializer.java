@@ -2,6 +2,9 @@ package org.powernukkitx.level.lighting;
 
 import org.powernukkitx.level.format.Chunk;
 import org.powernukkitx.level.format.ChunkSection;
+import org.powernukkitx.level.format.IChunk;
+
+import java.util.Arrays;
 
 /**
  * Initializes direct sky light values for chunk columns before normal propagation runs.
@@ -53,9 +56,11 @@ public final class DirectSkyInitializer {
             }
         }
 
+        byte[] skyLight = null;
         for (int sectionY = minSectionY; sectionY <= maxSectionY; sectionY++) {
-            int sectionMinY = Math.max(sectionY << 4, minHeight);
-            int sectionMaxY = Math.min((sectionY << 4) + 15, maxHeight);
+            int sectionBaseY = sectionY << 4;
+            int sectionMinY = Math.max(sectionBaseY, minHeight);
+            int sectionMaxY = Math.min(sectionBaseY + 15, maxHeight);
             ChunkSection section = chunk.getSection(sectionY);
 
             if (sectionMaxY < minimumSkyStart) {
@@ -71,16 +76,22 @@ public final class DirectSkyInitializer {
             if (section == null) section = chunk.getOrCreateSectionForLighting(sectionY);
             if (section == null) continue;
 
-            section.setAllSkyLight((byte) 0);
-            for (int z = 0; z < 16; z++) {
-                for (int x = 0; x < 16; x++) {
+            if (skyLight == null) {
+                skyLight = new byte[ChunkSection.SIZE];
+            } else {
+                Arrays.fill(skyLight, (byte) 0);
+            }
+            for (int x = 0; x < 16; x++) {
+                for (int z = 0; z < 16; z++) {
                     int skyStart = skyStarts[(z << 4) | x];
                     int firstY = Math.max(sectionMinY, skyStart);
-                    for (int y = firstY; y <= sectionMaxY; y++) {
-                        section.setBlockSkyLight(x, y & 0x0f, z, (byte) MAX_LIGHT);
-                    }
+                    if (firstY > sectionMaxY) continue;
+                    int columnStart = IChunk.index(x, 0, z);
+                    Arrays.fill(skyLight, columnStart + firstY - sectionBaseY,
+                            columnStart + sectionMaxY - sectionBaseY + 1, (byte) MAX_LIGHT);
                 }
             }
+            section.lighting().replaceSkyLightFrom(skyLight);
         }
     }
 }

@@ -11,7 +11,6 @@ import org.powernukkitx.utils.random.NukkitRandom;
 import io.netty.buffer.ByteBuf;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
-import org.cloudburstmc.protocol.common.util.VarInts;
 
 import java.util.Arrays;
 import java.util.List;
@@ -185,6 +184,10 @@ public class BlockPalette extends Palette<BlockState> {
     @Override
     public boolean isEmpty() {
         if (nonAirCount < 0) {
+            if (this.bitArray.version() == BitArrayVersion.V0) {
+                nonAirCount = get(0) == BlockAir.STATE ? 0 : ChunkSection.SIZE;
+                return nonAirCount == 0;
+            }
             int count = 0;
             for (int i = 0; i < ChunkSection.SIZE; i++) {
                 if (get(i) != BlockAir.STATE) count++;
@@ -204,7 +207,7 @@ public class BlockPalette extends Palette<BlockState> {
         if (needReObfuscate) {
             blockChangeCache = blockChanges.get();
             if (obfuscatePalette == null) {
-                obfuscatePalette = new BlockPalette(BlockAir.STATE);
+                obfuscatePalette = new BlockPalette(BlockAir.STATE, BitArrayVersion.V0);
                 this.copyTo(obfuscatePalette);
             }
             for (int i = 0; i < ChunkSection.SIZE; i++) {
@@ -229,12 +232,7 @@ public class BlockPalette extends Palette<BlockState> {
             write = obfuscatePalette;
         }
 
-        write.ensureWordCapacity(byteBuf, MAX_VARINT_BYTES);
-        byteBuf.writeByte(getPaletteHeader(write.bitArray.version(), true));
-        for (int word : write.bitArray.words()) byteBuf.writeIntLE(word);
-        this.bitArray.writeSizeToNetwork(byteBuf, write.palette.size());
-        for (BlockState value : write.palette)
-            VarInts.writeInt(byteBuf, serializer.serialize(value));
+        write.writeToNetwork(byteBuf, serializer);
     }
 
     public void setNeedReObfuscate() {

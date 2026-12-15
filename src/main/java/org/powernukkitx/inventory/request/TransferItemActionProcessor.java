@@ -5,6 +5,7 @@ import org.cloudburstmc.protocol.bedrock.data.payload.inventory.net.ItemStackNet
 import org.powernukkitx.Player;
 import org.powernukkitx.Server;
 import org.powernukkitx.command.selector.args.impl.R;
+import org.powernukkitx.event.inventory.FurnaceExtractEvent;
 import org.powernukkitx.inventory.CreativeOutputInventory;
 import org.powernukkitx.inventory.Inventory;
 import org.powernukkitx.inventory.SmeltingInventory;
@@ -42,6 +43,11 @@ public abstract class TransferItemActionProcessor<T extends TransferItemStackReq
         int destinationSlot = destination.fromNetworkSlot(action.getDestination().getSlot());
         int destinationStackNetworkId = action.getDestination().getStackNetworkId();
         int count = action.getAmount();
+        if (count <= 0
+            || (destination instanceof SmeltingInventory
+            && destinationSlot == SmeltingInventory.SLOT_RESULT)) {
+            return context.error();
+        }
         var sourItem = source.getUnclonedItem(sourceSlot);
         if (sourItem.isNull()) {
             log.debug("transfer an air item is not allowed");
@@ -161,12 +167,12 @@ public abstract class TransferItemActionProcessor<T extends TransferItemStackReq
             resultDestItem = destination.getItem(destinationSlot);
         }
 
-        // Drop furnace experience when player takes item out of the result slot
-        if (source instanceof SmeltingInventory inventory) {
-            if (sourceSlot == SmeltingInventory.SLOT_RESULT && (sourItem.isNull() || sourItem.getCount() > 0)) {
-                var holder = inventory.getHolder();
-                holder.dropXp();
-            }
+        if (source instanceof SmeltingInventory furnace
+            && sourceSlot == SmeltingInventory.SLOT_RESULT) {
+            furnace.getHolder().dropXp();
+            player.getServer().getPluginManager().callEvent(
+                new FurnaceExtractEvent(player, sourItem.getId(), count)
+            );
         }
 
         var destItemStackResponseSlot =

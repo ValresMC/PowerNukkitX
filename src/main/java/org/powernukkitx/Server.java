@@ -2379,7 +2379,7 @@ public class Server {
      * @param info the player info
      */
     void updateName(Player.PlayerInfo info) {
-        var uniqueId = uuidFromXUID(resolveXuid(info, this.getProxyAuthProvider()));
+        var uniqueId = resolvePlayerUuid(info, this.getProxyAuthProvider());
         var name = info.getIdentityClaims().extraData.displayName;
 
         byte[] nameKey = PlayerDataKeys.name(name);
@@ -2404,6 +2404,28 @@ public class Server {
     public static String resolveXuid(Player.PlayerInfo info, @Nullable ProxyAuthProvider proxy) {
         String xuid = info.getIdentityClaims().extraData.xuid;
         return proxy != null ? proxy.getXuid(info.getClientChainData(), xuid) : xuid;
+    }
+
+    /**
+     * Resolves the UUID used for a player session and its saved data. A signed login or a
+     * configured authentication proxy may supply an XUID. Otherwise the normalized login
+     * name is hashed in a separate namespace so offline players have distinct save keys.
+     *
+     * @param info the validated login data
+     * @param proxy the configured authentication provider, or {@code null}
+     * @return the persistent UUID for the player
+     */
+    public static @NotNull UUID resolvePlayerUuid(@NotNull Player.PlayerInfo info, @Nullable ProxyAuthProvider proxy) {
+        final boolean trustedXuid = info.isXboxAuth() || (proxy != null && proxy.isUnsignedLoginAllowed());
+        if (trustedXuid) {
+            final String xuid = resolveXuid(info, proxy);
+            if (xuid != null && !xuid.isBlank() && !"0".equals(xuid)) {
+                return uuidFromXUID(xuid);
+            }
+        }
+
+        final String name = info.getIdentityClaims().extraData.displayName.toLowerCase(Locale.ROOT);
+        return UUID.nameUUIDFromBytes(("pocket-auth-1-offline:" + name).getBytes(StandardCharsets.UTF_8));
     }
 
     /**

@@ -157,4 +157,71 @@ public class PaletteConsistencyTest {
             buf.release();
         }
     }
+
+    @Test
+    void emptySectionKeepsUntouchedLayerCompact() {
+        ChunkSection section = new ChunkSection((byte) 0);
+        Assertions.assertEquals(BitArrayVersion.V0, section.blockLayer()[0].bitArray.version());
+        Assertions.assertEquals(BitArrayVersion.V0, section.blockLayer()[1].bitArray.version());
+
+        section.setBlockState(1, 2, 3, states[1], 0);
+
+        Assertions.assertSame(states[1], section.getBlockState(1, 2, 3));
+        Assertions.assertSame(states[0], section.getBlockState(1, 2, 4));
+        Assertions.assertTrue(section.blockLayer()[1].isEmpty());
+        Assertions.assertEquals(0, section.blockLayer()[1].bitArray.words().length);
+    }
+
+    @Test
+    void oldAndCompactPersistentPalettesCanShareASection() {
+        BlockPalette old = new BlockPalette(states[1], BitArrayVersion.V2);
+        BlockPalette compact = new BlockPalette(states[5], BitArrayVersion.V0);
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            old.writeToStoragePersistent(buffer, BlockState::getBlockStateTag);
+            final int compactTagStart = buffer.writerIndex() + 1;
+            compact.writeToStoragePersistent(buffer, BlockState::getBlockStateTag);
+            final int compactTagEnd = PaletteEntryHashCache.entryEnd(buffer, compactTagStart);
+            Assertions.assertEquals(buffer.writerIndex(), compactTagEnd);
+
+            for (int pass = 0; pass < 2; pass++) {
+                buffer.readerIndex(0);
+                BlockPalette first = new BlockPalette(states[0]);
+                BlockPalette second = new BlockPalette(states[0]);
+                first.readFromStoragePersistent(buffer, Registries.BLOCKSTATE::get);
+                second.readFromStoragePersistent(buffer, Registries.BLOCKSTATE::get);
+
+                Assertions.assertEquals(BitArrayVersion.V0, first.bitArray.version());
+                Assertions.assertEquals(BitArrayVersion.V0, second.bitArray.version());
+                Assertions.assertSame(states[1], first.get(ChunkSection.SIZE - 1));
+                Assertions.assertSame(states[5], second.get(ChunkSection.SIZE - 1));
+                Assertions.assertFalse(first.isEmpty());
+                Assertions.assertFalse(buffer.isReadable());
+                final int slot = PaletteEntryHashCache.slot(buffer, compactTagStart, compactTagEnd);
+                Assertions.assertNotNull(PaletteEntryHashCache.get(buffer, compactTagStart, compactTagEnd, slot));
+
+                first.set(10, states[0]);
+                Assertions.assertSame(states[0], first.get(10));
+                Assertions.assertSame(states[1], first.get(11));
+            }
+        } finally {
+            buffer.release();
+        }
+    }
+
+    @Test
+    void compactNetworkPaletteReadsExactlyOneBlockHash() {
+        BlockPalette source = new BlockPalette(states[1], BitArrayVersion.V0);
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            source.writeToNetwork(buffer, BlockState::blockStateHash);
+            BlockPalette restored = new BlockPalette(states[0]);
+            restored.readFromNetwork(buffer, Registries.BLOCKSTATE::get);
+
+            Assertions.assertSame(states[1], restored.get(ChunkSection.SIZE - 1));
+            Assertions.assertFalse(buffer.isReadable());
+        } finally {
+            buffer.release();
+        }
+    }
 }

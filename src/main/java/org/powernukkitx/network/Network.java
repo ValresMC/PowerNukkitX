@@ -536,12 +536,9 @@ public class Network implements NetworkInterface, SignalingService {
         }
 
         session.setCodec(NetworkConstants.CODEC);
-        session.setPacketHandler(new NetworkPacketHandler(this.server,
-            new PlayerSessionHolder(
-                session,
-                this.server.getSettings().networkSettings().rateLimitSettings()
-            )
-        ));
+        final NetworkSettings settings = this.server.getSettings().networkSettings();
+        final PlayerSessionHolder holder = new PlayerSessionHolder(session, settings.rateLimitSettings());
+        session.setPacketHandler(new NetworkPacketHandler(this.server, holder));
         final Channel sessionChannel = session.getPeer().getChannel();
         this.sessionMap.put(address, session);
         if (this.botnetDetector != null) {
@@ -555,6 +552,7 @@ public class Network implements NetworkInterface, SignalingService {
                 this.sessionMap.values().remove(session);
             }
         });
+        holder.startLoginDeadline(settings.loginTimeoutSeconds());
     }
 
     /**
