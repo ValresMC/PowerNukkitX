@@ -7,6 +7,7 @@ import org.powernukkitx.PlayerHandle;
 import org.powernukkitx.Server;
 import org.powernukkitx.api.NonComputationAtomic;
 import org.powernukkitx.block.*;
+import org.powernukkitx.block.customblock.BlockDataDriven;
 import org.powernukkitx.block.customblock.CustomBlock;
 import org.powernukkitx.block.customblock.CustomBlockDefinition;
 import org.powernukkitx.block.customblock.CustomBlockDefinition.BlockTickSettings;
@@ -344,6 +345,7 @@ public class Level implements Metadatable, LiquidUpdateAccess {
         randomTickBlocks.add(BlockID.WATER);
         randomTickBlocks.add(BlockID.MANGROVE_PROPAGULE);
         randomTickBlocks.add(BlockID.SULFUR_SPIKE);
+        randomTickBlocks.add(BlockID.ICICLE);
     }
 
     private record PendingActorLink(long vehicleUniqueId, int linkId) {
@@ -2192,9 +2194,13 @@ public class Level implements Metadatable, LiquidUpdateAccess {
                     }
 
                     if (!cancelled) {
-                        block.onUpdate(BLOCK_UPDATE_NORMAL);
-                        if (queuedUpdate.neighbor != null) {
-                            block.onNeighborChange(queuedUpdate.neighbor.getOpposite());
+                        try {
+                            block.onUpdate(BLOCK_UPDATE_NORMAL);
+                            if (queuedUpdate.neighbor != null) {
+                                block.onNeighborChange(queuedUpdate.neighbor.getOpposite());
+                            }
+                        } catch (Exception | StackOverflowError e) {
+                            log.error("Error updating block {} at {}, {}, {} in level {}", block.getId(), block.getFloorX(), block.getFloorY(), block.getFloorZ(), this.getName(), e);
                         }
                     }
                 }
@@ -2238,7 +2244,19 @@ public class Level implements Metadatable, LiquidUpdateAccess {
                     if (entity instanceof EntityAsyncPrepare) {
                         seenAsyncPrepare = true;
                     }
-                    if (entity.closed || !entity.onUpdate(currentTick)) {
+                    boolean keepTicking;
+                    try {
+                        keepTicking = !entity.closed && entity.onUpdate(currentTick);
+                    } catch (Exception | StackOverflowError e) {
+                        if (entity instanceof Player player) {
+                            player.handleTickFailure(e);
+                            keepTicking = true;
+                        } else {
+                            log.error("Error ticking entity {} (runtime id {}) in level {}", entity.getIdentifier(), id, this.getName(), e);
+                            keepTicking = false;
+                        }
+                    }
+                    if (!keepTicking) {
                         this.updateEntities.remove(id);
                     }
                 }
@@ -2247,8 +2265,12 @@ public class Level implements Metadatable, LiquidUpdateAccess {
             if (prof) phase[5] = -phaseStart + (phaseStart = System.nanoTime());
             this.updateBlockEntities.removeIf(blockEntity -> {
                 synchronized (blockEntity) {
-                    if (!blockEntity.closed && blockEntity.getLevel() == this && blockEntity.onUpdate()) {
-                        return false;
+                    try {
+                        if (!blockEntity.closed && blockEntity.getLevel() == this && blockEntity.onUpdate()) {
+                            return false;
+                        }
+                    } catch (Exception | StackOverflowError e) {
+                        log.error("Error ticking block entity {} at {}, {}, {} in level {}", blockEntity.getSaveId(), blockEntity.getFloorX(), blockEntity.getFloorY(), blockEntity.getFloorZ(), this.getName(), e);
                     }
                 }
                 this.updateBlockEntitySet.remove(blockEntity);
@@ -3081,7 +3103,11 @@ public class Level implements Metadatable, LiquidUpdateAccess {
                     }
                     Block block = Block.get(state, this, (chunk.getX() << 4) + x, (section.y() << 4) + y, (chunk.getZ() << 4) + z);
                     block.setLevel(this);
-                    block.onUpdate(BLOCK_UPDATE_RANDOM);
+                    try {
+                        block.onUpdate(BLOCK_UPDATE_RANDOM);
+                    } catch (Exception | StackOverflowError e) {
+                        log.error("Error random ticking block {} at {}, {}, {} in level {}", block.getId(), block.getFloorX(), block.getFloorY(), block.getFloorZ(), this.getName(), e);
+                    }
                 }
             }
         }
@@ -4962,6 +4988,27 @@ public class Level implements Metadatable, LiquidUpdateAccess {
         return entities;
     }
 
+    public void resyncBlocksFor(@NotNull Player player, @NotNull Block... blocks) {
+        if (blocks.length == 0) {
+            return;
+        }
+        Map<BlockVector3, Block> unique = new LinkedHashMap<>();
+        for (Block block : blocks) {
+            unique.putIfAbsent(block.asBlockVector3(), block);
+        }
+        Player[] players = {player};
+        Block[] layer0 = new Block[unique.size()];
+        Block[] layer1 = new Block[unique.size()];
+        int i = 0;
+        for (Block block : unique.values()) {
+            layer0[i] = getBlock(block);
+            layer1[i] = block.getLevelBlockAtLayer(1);
+            i++;
+        }
+        sendBlocks(players, layer0, UpdateBlockPacket.FLAG_ALL_PRIORITY);
+        sendBlocks(players, layer1, UpdateBlockPacket.FLAG_ALL_PRIORITY, 1);
+    }
+
     public Item useItemOn(Vector3 vector, Item item, BlockFace face, ItemUseInventoryTransaction data) {
         return this.useItemOn(vector, item, face, data, null);
     }
@@ -4972,7 +5019,7 @@ public class Level implements Metadatable, LiquidUpdateAccess {
 
     public Item useItemOn(Vector3 vector, Item item, BlockFace face, ItemUseInventoryTransaction data, Player player, boolean playSound) {
         Block target = this.getBlock(vector);
-        Block block = target.canBeReplaced() ? target : (target.getSnowloggingLevel() > 0 && item.getBlock() instanceof BlockSnowLayer ? target : target.getSide(face));
+        Block block = replacesTarget(item, target) ? target : (target.getSnowloggingLevel() > 0 && item.getBlock() instanceof BlockSnowLayer ? target : target.getSide(face));
 
         float fx = data.getClickPosition().getX();
         float fy = data.getClickPosition().getY();
@@ -5026,6 +5073,10 @@ public class Level implements Metadatable, LiquidUpdateAccess {
                         addSound(player, Sound.RANDOM_BREAK);
                         item = Item.AIR;
                     }
+                    boolean placesBlock = item.canBePlaced() || item.getBlockPlacerTargetBlock() != null;
+                    if (placesBlock && block.canBeReplaced() && data.getClientInteractPrediction() == ItemUsePredictedResult.SUCCESS) {
+                        resyncBlocksFor(player, block);
+                    }
                     return item;
                 }
 
@@ -5040,10 +5091,25 @@ public class Level implements Metadatable, LiquidUpdateAccess {
             }
         }
 
-        if (data.getClientInteractPrediction() == ItemUsePredictedResult.SUCCESS) {
+        if (data.getClientInteractPrediction() == ItemUsePredictedResult.SUCCESS || isPlacementFiltered(item)) {
             return placeBlock(item, face, fx, fy, fz, player, playSound, block, target);
         }
         return item;
+    }
+
+    /**
+     * Clients predict a pack block's placement filter as failing where the dedicated server, which decides
+     * by the filter itself, places the block. Such placements are left to the filter.
+     */
+    private static boolean isPlacementFiltered(Item item) {
+        return item.canBePlaced() && item.getBlock() instanceof BlockDataDriven dataDriven && dataDriven.hasPlacementFilter();
+    }
+
+    /**
+     * A liquid-clipped item treats liquid as a surface, so it places on top of the liquid instead of into it.
+     */
+    private static boolean replacesTarget(Item item, Block target) {
+        return target.canBeReplaced() && !(target instanceof BlockLiquid && item.isLiquidClipped());
     }
 
     private Block beforePlaceBlock(Item item, BlockFace face, Block block, Block target) {
@@ -5055,6 +5121,8 @@ public class Level implements Metadatable, LiquidUpdateAccess {
         } else {
             Block blockToPlace = item.getBlockPlacerTargetBlock();
             if (blockToPlace == null) return null;
+            List<String> useOn = item.getCustomDefinition().getBlockPlacerData().useOn();
+            if (!useOn.isEmpty() && !useOn.contains(target.getId())) return null;
             hand = blockToPlace;
             hand.position(block);
         }
@@ -5078,7 +5146,7 @@ public class Level implements Metadatable, LiquidUpdateAccess {
         }
 
         // cause bug (eg: frog_spawn) (and I don't know what this is for)
-        if (!(hand instanceof BlockFrogSpawn) && target.canBeReplaced()) {
+        if (!(hand instanceof BlockFrogSpawn) && replacesTarget(item, target)) {
             block = target;
             hand.position(block);
         }
@@ -5096,29 +5164,9 @@ public class Level implements Metadatable, LiquidUpdateAccess {
         }
 
         if (player != null) {
-            boolean canChangeBlock = block.isBlockChangeAllowed(player);
-            if ((!player.getAdventureSettings().get(AbilitiesIndex.BUILD) && !canChangeBlock) || !canChangeBlock)
-                return null;
-
             BlockPlaceEvent event = new BlockPlaceEvent(player, hand, block, target, item);
-            if (player.isAdventure()) {
-                Object tag = item.getNbtEntry("CanPlaceOn");
-                boolean canPlace = canChangeBlock;
-                if (tag instanceof List<?> listTag) {
-                    for (Object v : listTag) {
-                        if (!(v instanceof String stringTag)) {
-                            continue;
-                        }
-                        Item entry = Item.get(stringTag);
-                        if (!entry.isNull() && entry.getBlock().getId().equals(target.getId())) {
-                            canPlace = true;
-                            break;
-                        }
-                    }
-                }
-                if (!canPlace) {
-                    event.setCancelled();
-                }
+            if (!block.isBlockPlacementAllowed(player, item, target)) {
+                event.setCancelled();
             }
             if (!player.isOp() && isInSpawnRadius(target)) {
                 event.setCancelled();

@@ -121,9 +121,12 @@ import org.powernukkitx.registry.CreativeGroupsRegistry;
 import org.powernukkitx.registry.RecipeRegistry;
 import org.powernukkitx.registry.Registries;
 import org.powernukkitx.registry.RegistryCache;
+import org.powernukkitx.addons.AddonManager;
 import org.powernukkitx.resourcepacks.ResourcePackManager;
+import org.powernukkitx.resourcepacks.loader.AddonPackLoader;
 import org.powernukkitx.resourcepacks.loader.CdnResourcePackLoader;
 import org.powernukkitx.resourcepacks.loader.JarPluginResourcePackLoader;
+import org.powernukkitx.resourcepacks.loader.ResourcePackLoader;
 import org.powernukkitx.resourcepacks.loader.ZippedResourcePackLoader;
 import org.powernukkitx.scheduler.ServerScheduler;
 import org.powernukkitx.scheduler.Task;
@@ -152,6 +155,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -248,6 +252,7 @@ public class Server {
     private final boolean levelThreadMode;
     private SimpleCommandMap commandMap;
     private ResourcePackManager resourcePackManager;
+    private AddonManager addonManager;
     private ConsoleCommandSender consoleSender;
     private IScoreboardManager scoreboardManager;
     private FunctionManager functionManager;
@@ -509,10 +514,13 @@ public class Server {
             recipesEnabled = recipes;
         }
 
+        final boolean addonsEnabled = settings.addonSettings().enabled();
         final boolean useRegistryCache = settings.performanceSettings().registryCacheEnabled()
-            && creativeInventoryEnabled && recipesEnabled;
+            && creativeInventoryEnabled && recipesEnabled && !addonsEnabled;
         if (settings.performanceSettings().registryCacheEnabled() && !useRegistryCache) {
-            log.info("Registry cache is bypassed because the creative inventory or recipe registry is disabled by gameplay settings");
+            log.info(addonsEnabled
+                    ? "Registry cache is bypassed because addon support is enabled, and behavior packs change the cached data"
+                    : "Registry cache is bypassed because the creative inventory or recipe registry is disabled by gameplay settings");
         }
 
         final RegistryCache registryCache;
@@ -525,7 +533,7 @@ public class Server {
             registryCache = cache;
         }
 
-        CompletableFuture<Void> registriesF = startRegistries(registryCache, creativeInventoryEnabled, recipesEnabled);
+        CompletableFuture<Void> registriesF = startRegistries(computeThreadPool, registryCache, creativeInventoryEnabled, recipesEnabled);
 
         int chunkIoThreads = this.settings.chunkSettings().chunkIoThreads();
         if (chunkIoThreads <= 0) {
@@ -730,11 +738,19 @@ public class Server {
         }
 
         scoreboardManager = new ScoreboardManager(new LevelDBScoreboardStorage(serverDataDB));
-        this.resourcePackManager = new ResourcePackManager(
+        Set<ResourcePackLoader> packLoaders = new LinkedHashSet<>(List.of(
             new ZippedResourcePackLoader(new File(PowerNukkitX.DATA_PATH, "resource_packs")),
             new JarPluginResourcePackLoader(new File(this.pluginPath)),
-            new CdnResourcePackLoader(this.settings.gameplaySettings()));
-
+            new CdnResourcePackLoader(this.settings.gameplaySettings())));
+        if (this.settings.addonSettings().enabled()) {
+            packLoaders.add(new AddonPackLoader(new File(PowerNukkitX.DATA_PATH, "addons")));
+            packLoaders.add(new AddonPackLoader(new File(PowerNukkitX.DATA_PATH, "behavior_packs")));
+        }
+        this.resourcePackManager = new ResourcePackManager(packLoaders);
+        this.addonManager = new AddonManager();
+        if (this.settings.addonSettings().enabled()) {
+            this.addonManager.loadContent(this.resourcePackManager);
+        }
         this.commandMap = new SimpleCommandMap(this);
         this.pluginManager = new PluginManager(this, this.commandMap);
         this.pluginManager.subscribeToPermission(Server.BROADCAST_CHANNEL_ADMINISTRATIVE, this.consoleSender);
@@ -831,68 +847,75 @@ public class Server {
         this.start();
     }
 
-    private CompletableFuture<Void> startRegistries(RegistryCache registryCache, boolean creativeInventoryEnabled, boolean recipesEnabled) {
-        CompletableFuture<Void> blockF = CompletableFuture.runAsync(Registries.BLOCK::init, computeThreadPool);
-        CompletableFuture<Void> potionF = CompletableFuture.runAsync(Registries.POTION::init, computeThreadPool);
-        CompletableFuture<Void> effectF = CompletableFuture.runAsync(Registries.EFFECT::init, computeThreadPool);
+    /**
+     * Initialises every registry the server needs, in dependency order, on {@code pool}.
+     * <p>
+     * Also used by {@code --aot-train} to load the same classes a real boot loads.
+     *
+     * @param registryCache restored instead of parsing the bundled game data when non-null
+     */
+    static CompletableFuture<Void> startRegistries(Executor pool, @Nullable RegistryCache registryCache, boolean creativeInventoryEnabled, boolean recipesEnabled) {
+        CompletableFuture<Void> blockF = CompletableFuture.runAsync(Registries.BLOCK::init, pool);
+        CompletableFuture<Void> potionF = CompletableFuture.runAsync(Registries.POTION::init, pool);
+        CompletableFuture<Void> effectF = CompletableFuture.runAsync(Registries.EFFECT::init, pool);
         CompletableFuture<Void> itemF = CompletableFuture.allOf(potionF, effectF)
-            .thenRunAsync(Registries.ITEM::init, computeThreadPool);
+            .thenRunAsync(Registries.ITEM::init, pool);
 
-        CompletableFuture<Void> entityF = CompletableFuture.runAsync(Registries.ENTITY::init, computeThreadPool);
-        CompletableFuture<Void> blockEntityF = CompletableFuture.runAsync(Registries.BLOCKENTITY::init, computeThreadPool);
+        CompletableFuture<Void> entityF = CompletableFuture.runAsync(Registries.ENTITY::init, pool);
+        CompletableFuture<Void> blockEntityF = CompletableFuture.runAsync(Registries.BLOCKENTITY::init, pool);
         CompletableFuture<Void> itemRtIdF = CompletableFuture.runAsync(registryCache != null
                 ? () -> registryCache.restoreItemRuntimeId(Registries.ITEM_RUNTIMEID)
                 : Registries.ITEM_RUNTIMEID::init,
-            computeThreadPool);
+            pool);
         CompletableFuture<Void> biomeF = CompletableFuture.runAsync(registryCache != null
                 ? () -> registryCache.restoreBiome(Registries.BIOME)
                 : Registries.BIOME::init,
-            computeThreadPool);
-        CompletableFuture<Void> fuelF = CompletableFuture.runAsync(Registries.FUEL::init, computeThreadPool);
-        CompletableFuture<Void> generatorF = CompletableFuture.runAsync(Registries.GENERATOR::init, computeThreadPool);
-        CompletableFuture<Void> genStageF = CompletableFuture.runAsync(Registries.GENERATE_STAGE::init, computeThreadPool);
-        CompletableFuture<Void> populatorF = CompletableFuture.runAsync(Registries.POPULATOR::init, computeThreadPool);
-        CompletableFuture<Void> genFeatF = CompletableFuture.runAsync(Registries.GENERATE_FEATURE::init, computeThreadPool);
-        CompletableFuture<Void> structureSpawnOverrideF = CompletableFuture.runAsync(Registries.STRUCTURE_SPAWN_OVERRIDE::init, computeThreadPool);
-        CompletableFuture<Void> voxelF = CompletableFuture.runAsync(Registries.VOXEL_SHAPE::init, computeThreadPool);
-        CompletableFuture<Void> disconnectF = CompletableFuture.runAsync(Registries.DISCONNECT_REASON::init, computeThreadPool);
-        CompletableFuture<Void> trimF = CompletableFuture.runAsync(Registries.TRIM::init, computeThreadPool);
+            pool);
+        CompletableFuture<Void> fuelF = CompletableFuture.runAsync(Registries.FUEL::init, pool);
+        CompletableFuture<Void> generatorF = CompletableFuture.runAsync(Registries.GENERATOR::init, pool);
+        CompletableFuture<Void> genStageF = CompletableFuture.runAsync(Registries.GENERATE_STAGE::init, pool);
+        CompletableFuture<Void> populatorF = CompletableFuture.runAsync(Registries.POPULATOR::init, pool);
+        CompletableFuture<Void> genFeatF = CompletableFuture.runAsync(Registries.GENERATE_FEATURE::init, pool);
+        CompletableFuture<Void> structureSpawnOverrideF = CompletableFuture.runAsync(Registries.STRUCTURE_SPAWN_OVERRIDE::init, pool);
+        CompletableFuture<Void> voxelF = CompletableFuture.runAsync(Registries.VOXEL_SHAPE::init, pool);
+        CompletableFuture<Void> disconnectF = CompletableFuture.runAsync(Registries.DISCONNECT_REASON::init, pool);
+        CompletableFuture<Void> trimF = CompletableFuture.runAsync(Registries.TRIM::init, pool);
 
         CompletableFuture<Void> blockStateF = blockF.thenRunAsync(registryCache != null
                 ? registryCache::restoreBlockStateColors
                 : Registries.BLOCKSTATE::init,
-            computeThreadPool);
-        CompletableFuture<Void> structureF = blockF.thenRunAsync(Registries.STRUCTURE::init, computeThreadPool);
+            pool);
+        CompletableFuture<Void> structureF = blockF.thenRunAsync(Registries.STRUCTURE::init, pool);
         CompletableFuture<Void> creativeF = creativeInventoryEnabled
             ? CompletableFuture.allOf(itemF, blockStateF, potionF, entityF, itemRtIdF)
             .thenRunAsync(registryCache != null
                           ? () -> registryCache.restoreCreative(Registries.CREATIVE)
                           : Registries.CREATIVE::init,
-                computeThreadPool)
-            : CompletableFuture.runAsync(Registries.CREATIVE::initDisabled, computeThreadPool);
+                pool)
+            : CompletableFuture.runAsync(Registries.CREATIVE::initDisabled, pool);
         CompletableFuture<Void> recipeF = recipesEnabled
             ? creativeF.thenRunAsync(registryCache != null
                                      ? () -> Registries.RECIPE.init(registryCache.getRecipePktBytes())
                                      : Registries.RECIPE::init,
-            computeThreadPool)
-            : CompletableFuture.runAsync(Registries.RECIPE::initDisabled, computeThreadPool);
+            pool)
+            : CompletableFuture.runAsync(Registries.RECIPE::initDisabled, pool);
 
+        CompletableFuture<Void> professionF = blockStateF.thenRunAsync(Profession::init, pool);
         CompletableFuture<Void> miscF = CompletableFuture.runAsync(() -> {
-            Profession.init();
             Updater updater = BlockStateUpdaterBase.INSTANCE;
             Enchantment.init();
             Attribute.init();
-        }, computeThreadPool);
+        }, pool);
 
         CompletableFuture<Void> dispenseF = CompletableFuture.allOf(blockF, itemF)
             .thenRunAsync(() -> {
                 BlockComposter.init();
                 DispenseBehaviorRegister.init();
-            }, computeThreadPool);
+            }, pool);
 
         return CompletableFuture.allOf(potionF, entityF, blockEntityF, itemRtIdF, biomeF,
             fuelF, generatorF, genStageF, populatorF, genFeatF, structureF, structureSpawnOverrideF, effectF,
-            creativeF, recipeF, voxelF, disconnectF, trimF, miscF, dispenseF);
+            creativeF, recipeF, voxelF, disconnectF, trimF, professionF, miscF, dispenseF);
     }
 
 
@@ -1312,8 +1335,12 @@ public class Server {
     private void checkTickUpdates(int currentTick) {
         boolean tickPlayers = !this.levelThreadMode && getSettings().levelSettings().alwaysTickPlayers();
         for (Player player : this.players.values()) {
-            if (tickPlayers) player.onUpdate(currentTick);
-            player.checkNetwork();
+            try {
+                if (tickPlayers) player.onUpdate(currentTick);
+                player.checkNetwork();
+            } catch (Exception | StackOverflowError e) {
+                player.handleTickFailure(e);
+            }
         }
 
         int baseTickRate = getSettings().levelSettings().baseTickRate();
@@ -3280,6 +3307,14 @@ public class Server {
 
     public ResourcePackManager getResourcePackManager() {
         return resourcePackManager;
+    }
+
+    /**
+     * @return the behaviour pack content pipeline, which holds what was parsed out of the
+     * loaded packs; never null, but empty when addon support is disabled
+     */
+    public AddonManager getAddonManager() {
+        return addonManager;
     }
 
     public FreezableArrayManager getFreezableArrayManager() {

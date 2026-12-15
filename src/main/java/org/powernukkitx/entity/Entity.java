@@ -1127,7 +1127,7 @@ public abstract class Entity extends Location implements Metadatable, EntityID {
         }
         try {
             this.initEntity();
-            if (this.initialized) return;
+            if (this.closed || this.initialized) return;
             this.initialized = true;
 
             this.chunk.addEntity(this);
@@ -6750,6 +6750,17 @@ public abstract class Entity extends Location implements Metadatable, EntityID {
         if (strength < 0 || strength > 1)
             throw new IllegalArgumentException("Freezing Effect Strength must be between 0 and 1");
         this.setDataProperty(ActorDataTypes.FREEZING_EFFECT_STRENGTH, strength);
+    }
+
+    /**
+     * Whether the freezing effect can touch this entity at all. Powder snow doesn't ask.
+     */
+    public boolean isImmuneToFreezingEffect() {
+        return this.isUndead();
+    }
+
+    protected boolean isFrozenByEffect() {
+        return this.hasEffect(EffectType.FREEZING) && !this.isOnFire() && !this.isImmuneToFreezingEffect();
     }
 
     public int getFreezingTicks() {
