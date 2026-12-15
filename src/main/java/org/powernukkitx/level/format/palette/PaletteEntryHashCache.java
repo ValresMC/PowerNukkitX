@@ -7,9 +7,9 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /** Caches the version and block state hash for repeated persistent palette NBT entries. */
 final class PaletteEntryHashCache {
-    private static final int MAX_ENTRY_BYTES = 512;
+    static final int MAX_ENTRY_BYTES = 512;
     private static final int MAX_DEPTH = 8;
-    private static final int SLOT_COUNT = 8192;
+    static final int SLOT_COUNT = 8192;
     // One entry per slot limits the total retained key bytes to 4 MiB.
     private static final AtomicReferenceArray<Entry> ENTRIES = new AtomicReferenceArray<>(SLOT_COUNT);
 
@@ -65,6 +65,23 @@ final class PaletteEntryHashCache {
         final byte[] bytes = new byte[end - start];
         buffer.getBytes(start, bytes);
         ENTRIES.set(slot, new Entry(bytes, version, blockHash));
+    }
+
+    static int size() {
+        int size = 0;
+        for (int slot = 0; slot < SLOT_COUNT; slot++) {
+            if (ENTRIES.get(slot) != null) {
+                size++;
+            }
+        }
+        return size;
+    }
+
+    // Used between test and benchmark runs with no readers active.
+    static void clear() {
+        for (int slot = 0; slot < SLOT_COUNT; slot++) {
+            ENTRIES.set(slot, null);
+        }
     }
 
     // Block state tags normally use only compounds, strings and scalar values. All other shapes

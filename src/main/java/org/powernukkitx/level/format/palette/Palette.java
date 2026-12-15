@@ -472,12 +472,19 @@ public class Palette<V> {
             }
         }
         if (storedVersion != 0 && storedVersion < NetworkConstants.BLOCK_STATE_VERSION_NO_REVISION) {
-
-            }
-        }
-        if (storedVersion != 0 && storedVersion < NetworkConstants.BLOCK_STATE_VERSION_NO_REVISION) {
             this.legacyStates = true;
         }
+
+        final V unknownState = (V) BlockUnknown.PROPERTIES.getDefaultState();
+        V resultingBlockState = deserializer.deserialize(blockRuntimeId);
+        if (blockRuntimeId != -2 && Objects.equals(resultingBlockState, unknownState)) {
+            int version;
+            if (storedVersion != 0) {
+                version = storedVersion;
+            } else {
+                SemVersion semVersion = SemVersion.fromString(NetworkConstants.DATA_FORMAT_VERSION);
+                version = CompoundTagUpdaterContext.makeVersion(semVersion.major(), semVersion.minor(), semVersion.patch());
+            }
 
             if (blockTag == null) {
                 byteBuf.readerIndex(start);
@@ -517,6 +524,9 @@ public class Palette<V> {
             }
         } else if (resultingBlockState != null) {
             this.addToPalette(resultingBlockState);
+        }
+    }
+
     private static NbtMap readBlockTag(ByteBuf buffer) throws IOException {
         try (final ByteBufInputStream input = new ByteBufInputStream(buffer);
              final NBTInputStream nbt = NbtUtils.createReaderLE(input)) {

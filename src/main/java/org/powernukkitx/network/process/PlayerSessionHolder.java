@@ -251,6 +251,16 @@ public class PlayerSessionHolder {
     }
 
     /**
+     * @return whether the session is still in a state before authentication
+     */
+    public boolean isAwaitingLogin() {
+        final SessionState current = this.state;
+        return current == SessionState.INITIAL
+            || current == SessionState.REQUESTED_NETWORK_SETTINGS
+            || current == SessionState.LOGIN;
+    }
+
+    /**
      * Starts the time limit for receiving the primary client's login. Call once on the session's
      * event loop, after installing its packet handler.
      *
@@ -262,9 +272,7 @@ public class PlayerSessionHolder {
         }
         this.loginDeadline = this.session.getPeer().getChannel().eventLoop().schedule(() -> {
             this.loginDeadline = null;
-            final SessionState current = this.state;
-            if (this.session.isConnected() && (current == SessionState.INITIAL
-                    || current == SessionState.REQUESTED_NETWORK_SETTINGS || current == SessionState.LOGIN)) {
+            if (this.session.isConnected() && this.isAwaitingLogin()) {
                 this.session.close("Login timed out");
             }
         }, timeoutSeconds, TimeUnit.SECONDS);

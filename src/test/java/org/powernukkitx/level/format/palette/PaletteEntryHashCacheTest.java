@@ -55,6 +55,9 @@ class PaletteEntryHashCacheTest {
 
         int[] expected = fullRead(Unpooled.wrappedBuffer(stone));
         for (int i = 0; i < 3; i++) {
+            if (i > 0) {
+                assertNotNull(lookup(buf));
+            }
             int[] actual = cachedRead(buf);
             assertEquals(expected[0], actual[0], "stored version");
             assertEquals(expected[1], actual[1], "block state hash");
@@ -64,7 +67,7 @@ class PaletteEntryHashCacheTest {
     }
 
     @Test
-    void differentVersionsAreCachedSeparatelyAndHashTheSame() throws IOException {
+    void differentVersionsAreDistinguishedAndHashTheSame() throws IOException {
         NbtMap tag = state("minecraft:oak_log", NbtMap.builder().putString("pillar_axis", "y").build());
         byte[] older = stored(tag, 17959425);
         byte[] newer = stored(tag, 18168865);
@@ -80,7 +83,6 @@ class PaletteEntryHashCacheTest {
             assertEquals(a[1], b[1], "version is not part of the hash");
             assertEquals(a[1], c[1], "version is not part of the hash");
         }
-        assertEquals(3, PaletteEntryHashCache.size());
     }
 
     @Test
@@ -91,16 +93,15 @@ class PaletteEntryHashCacheTest {
         for (int lead : new int[]{0, 1, 13, 400}) {
             ByteBuf buf = Unpooled.wrappedBuffer(new byte[lead], entry, new byte[]{1, 2, 3});
             buf.readerIndex(lead);
-            PaletteEntryHashCache.Probe probe = PaletteEntryHashCache.probe(buf);
-            assertNotNull(probe, "lead " + lead);
-            assertNotNull(PaletteEntryHashCache.lookup(probe, buf), "lead " + lead);
+            assertNotNull(lookup(buf), "lead " + lead);
+            cachedRead(buf);
             assertEquals(lead + entry.length, buf.readerIndex(), "lead " + lead);
         }
         assertEquals(1, PaletteEntryHashCache.size());
     }
 
     @Test
-    void tagsNestedDeeperThanTheReaderAllowsAreNotProbed() {
+    void tagsBeyondTheScanDepthAreNotCached() {
         // Laid out by hand: the NBT writer refuses this depth.
         int depth = 20;
         ByteBuf buf = Unpooled.buffer();
@@ -108,20 +109,19 @@ class PaletteEntryHashCacheTest {
         for (int i = 0; i < depth; i++) buf.writeByte(10).writeShortLE(1).writeByte('c');
         for (int i = 0; i <= depth; i++) buf.writeByte(0);
 
-        assertNull(PaletteEntryHashCache.probe(buf));
+        assertEquals(-1, PaletteEntryHashCache.entryEnd(buf, 0));
         assertEquals(0, buf.readerIndex());
     }
 
     @Test
-    void unknownTagTypesAreNotProbed() throws IOException {
+    void unknownTagTypesAreNotScanned() throws IOException {
         byte[] entry = stored(state("minecraft:stone", NbtMap.builder().putByte("x", (byte) 1).build()), 18168865);
         // Replace the type byte of "states"'s only child with 13, which no NBT version defines.
         int index = indexOf(entry, new byte[]{1, 1, 0, 'x'});
         assertTrue(index > 0);
         entry[index] = 13;
 
-        assertNull(PaletteEntryHashCache.probe(Unpooled.wrappedBuffer(entry)));
-        assertEquals(-1, PaletteEntryHashCache.scanTagEnd(Unpooled.wrappedBuffer(entry), 0));
+        assertEquals(-1, PaletteEntryHashCache.entryEnd(Unpooled.wrappedBuffer(entry), 0));
     }
 
     @Test
@@ -137,10 +137,11 @@ class PaletteEntryHashCacheTest {
             for (int t = 0; t < threads; t++) {
                 futures.add(pool.submit(() -> {
                     ByteBuf buf = Unpooled.wrappedBuffer(entry);
-                    PaletteEntryHashCache.Probe probe = PaletteEntryHashCache.probe(buf);
+                    int end = PaletteEntryHashCache.entryEnd(buf, 0);
+                    int slot = PaletteEntryHashCache.slot(buf, 0, end);
                     int[] result = fullRead(buf);
                     start.await();
-                    PaletteEntryHashCache.remember(probe, buf.readerIndex(), result[0], result[1]);
+                    PaletteEntryHashCache.remember(buf, 0, end, slot, result[0], result[1]);
                     return result;
                 }));
             }
@@ -149,25 +150,44 @@ class PaletteEntryHashCacheTest {
             pool.shutdownNow();
         }
         assertEquals(1, PaletteEntryHashCache.size());
-        assertEquals(entry.length + PaletteEntryHashCache.ENTRY_OVERHEAD, PaletteEntryHashCache.usedBytes(),
-                "duplicates must give back their reservation");
+        assertArrayEquals(expected, cachedRead(Unpooled.wrappedBuffer(entry)));
     }
 
     @Test
-    void entriesWithCollidingHashesAreKeptApart() throws IOException {
+    void entriesWithCollidingHashesReplaceEachOtherWithoutFalseHits() throws IOException {
         // "aa" and "bB" have the same Arrays.hashCode (97 * 31 + 97 == 98 * 31 + 66) and length.
         byte[] first = stored(state("minecraft:collide_aa", NbtMap.EMPTY), 18168865);
         byte[] second = stored(state("minecraft:collide_bB", NbtMap.EMPTY), 18168865);
         assertEquals(Arrays.hashCode(first), Arrays.hashCode(second));
 
-        cachedRead(Unpooled.wrappedBuffer(first));
-        assertArrayEquals(fullRead(Unpooled.wrappedBuffer(second)), cachedRead(Unpooled.wrappedBuffer(second)));
-        assertArrayEquals(fullRead(Unpooled.wrappedBuffer(first)), cachedRead(Unpooled.wrappedBuffer(first)));
-        assertEquals(2, PaletteEntryHashCache.size());
+        ByteBuf firstBuf = Unpooled.wrappedBuffer(first);
+        ByteBuf secondBuf = Unpooled.wrappedBuffer(second);
+        cachedRead(firstBuf);
+        assertNull(lookup(secondBuf));
+        assertArrayEquals(fullRead(Unpooled.wrappedBuffer(second)), cachedRead(secondBuf));
+
+        assertNull(lookup(firstBuf.readerIndex(0)));
+        assertNotNull(lookup(secondBuf.readerIndex(0)));
+        assertArrayEquals(fullRead(Unpooled.wrappedBuffer(first)), cachedRead(firstBuf));
+        assertEquals(1, PaletteEntryHashCache.size());
     }
 
     @Test
     void nestedTagsAreScannedToTheSameEndAsTheReader() throws IOException {
+        NbtMap states = NbtMap.builder()
+                .putCompound("inner", NbtMap.builder().putDouble("d", 1.5).putShort("s", (short) 8).build())
+                .build();
+        byte[] entry = stored(state("minecraft:custom_nested", states), 18168865);
+
+        assertEquals(entry.length, PaletteEntryHashCache.entryEnd(Unpooled.wrappedBuffer(entry), 0));
+        int[] expected = fullRead(Unpooled.wrappedBuffer(entry));
+        assertArrayEquals(expected, cachedRead(Unpooled.wrappedBuffer(entry)), "miss");
+        assertNotNull(lookup(Unpooled.wrappedBuffer(entry)));
+        assertArrayEquals(expected, cachedRead(Unpooled.wrappedBuffer(entry)), "hit");
+    }
+
+    @Test
+    void listsAndArraysFallBackToTheFullReader() throws IOException {
         NbtMap inner = NbtMap.builder()
                 .putIntArray("ints", new int[]{1, 2, 3})
                 .putLongArray("longs", new long[]{4L, 5L})
@@ -182,19 +202,19 @@ class PaletteEntryHashCacheTest {
                 .build();
         byte[] entry = stored(state("minecraft:custom_nested", states), 18168865);
 
-        assertEquals(entry.length, PaletteEntryHashCache.scanTagEnd(Unpooled.wrappedBuffer(entry), 0));
+        assertEquals(-1, PaletteEntryHashCache.entryEnd(Unpooled.wrappedBuffer(entry), 0));
         int[] expected = fullRead(Unpooled.wrappedBuffer(entry));
-        assertArrayEquals(expected, cachedRead(Unpooled.wrappedBuffer(entry)), "miss");
-        assertArrayEquals(expected, cachedRead(Unpooled.wrappedBuffer(entry)), "hit");
+        assertArrayEquals(expected, cachedRead(Unpooled.wrappedBuffer(entry)));
+        assertEquals(0, PaletteEntryHashCache.size());
     }
 
     @Test
-    void truncatedEntriesAreNeverProbed() throws IOException {
+    void truncatedEntriesAreNeverScanned() throws IOException {
         byte[] entry = stored(state("minecraft:stone", NbtMap.EMPTY), 18168865);
         cachedRead(Unpooled.wrappedBuffer(entry));
         for (int length = 0; length < entry.length; length++) {
             ByteBuf truncated = Unpooled.wrappedBuffer(entry, 0, length);
-            assertNull(PaletteEntryHashCache.probe(truncated), "length " + length);
+            assertEquals(-1, PaletteEntryHashCache.entryEnd(truncated, 0), "length " + length);
             assertEquals(0, truncated.readerIndex(), "length " + length);
         }
     }
@@ -207,9 +227,8 @@ class PaletteEntryHashCacheTest {
         ByteBuf buf = Unpooled.wrappedBuffer(lead, dirt, dirt, trailing);
         buf.readerIndex(lead.length);
 
-        PaletteEntryHashCache.Probe probe = PaletteEntryHashCache.probe(buf);
-        assertNotNull(probe);
-        assertNull(PaletteEntryHashCache.lookup(probe, buf));
+        assertEquals(lead.length + dirt.length, PaletteEntryHashCache.entryEnd(buf, lead.length));
+        assertNull(lookup(buf));
         assertEquals(lead.length, buf.readerIndex(), "a miss must leave the buffer untouched");
 
         cachedRead(buf);
@@ -223,32 +242,18 @@ class PaletteEntryHashCacheTest {
         NbtMap states = NbtMap.builder().putString("big", "x".repeat(PaletteEntryHashCache.MAX_ENTRY_BYTES)).build();
         byte[] entry = stored(state("minecraft:custom_big", states), 18168865);
 
-        assertNull(PaletteEntryHashCache.probe(Unpooled.wrappedBuffer(entry)));
+        assertEquals(-1, PaletteEntryHashCache.entryEnd(Unpooled.wrappedBuffer(entry), 0));
         assertArrayEquals(fullRead(Unpooled.wrappedBuffer(entry)), cachedRead(Unpooled.wrappedBuffer(entry)));
         assertEquals(0, PaletteEntryHashCache.size());
     }
 
     @Test
-    void byteBudgetIsNeverExceeded() throws IOException {
-        // Feed unique entries until one is read correctly without being stored: that is the budget
-        // refusing it. The cap only keeps a broken budget from looping forever.
-        int attempts = 0;
-        int cap = (int) (PaletteEntryHashCache.MAX_BYTES / PaletteEntryHashCache.ENTRY_OVERHEAD) + 1;
-        int sizeBefore;
-        do {
-            sizeBefore = PaletteEntryHashCache.size();
-            byte[] entry = stored(state("minecraft:custom_" + attempts++, NbtMap.EMPTY), 18168865);
+    void moreUniqueEntriesThanSlotsStillReadCorrectly() throws IOException {
+        for (int i = 0; i < PaletteEntryHashCache.SLOT_COUNT + 1; i++) {
+            byte[] entry = stored(state("minecraft:custom_" + i, NbtMap.EMPTY), 18168865);
             assertArrayEquals(fullRead(Unpooled.wrappedBuffer(entry)), cachedRead(Unpooled.wrappedBuffer(entry)));
-        } while (PaletteEntryHashCache.size() > sizeBefore && attempts < cap);
-
-        assertTrue(PaletteEntryHashCache.usedBytes() <= PaletteEntryHashCache.MAX_BYTES);
-        assertTrue(PaletteEntryHashCache.size() > 0);
-        assertTrue(attempts < cap, "the budget must have stopped storing");
-        assertEquals(sizeBefore, PaletteEntryHashCache.size(), "the refused entry must not be stored");
-
-        byte[] extra = stored(state("minecraft:custom_after_full", NbtMap.EMPTY), 18168865);
-        assertArrayEquals(fullRead(Unpooled.wrappedBuffer(extra)), cachedRead(Unpooled.wrappedBuffer(extra)));
-        assertEquals(sizeBefore, PaletteEntryHashCache.size());
+        }
+        assertTrue(PaletteEntryHashCache.size() <= PaletteEntryHashCache.SLOT_COUNT);
     }
 
     @Test
@@ -279,7 +284,13 @@ class PaletteEntryHashCacheTest {
         } finally {
             pool.shutdownNow();
         }
-        assertTrue(PaletteEntryHashCache.usedBytes() <= PaletteEntryHashCache.MAX_BYTES);
+        assertTrue(PaletteEntryHashCache.size() <= PaletteEntryHashCache.SLOT_COUNT);
+    }
+
+    private static PaletteEntryHashCache.Entry lookup(ByteBuf buf) {
+        int start = buf.readerIndex();
+        int end = PaletteEntryHashCache.entryEnd(buf, start);
+        return end < 0 ? null : PaletteEntryHashCache.get(buf, start, end, PaletteEntryHashCache.slot(buf, start, end));
     }
 
     /** The head of {@link Palette#addBlockPalette} before the cache. */
@@ -296,13 +307,17 @@ class PaletteEntryHashCacheTest {
     /** The head of {@link Palette#addBlockPalette} with the cache. */
     private static int[] cachedRead(ByteBuf buf) throws IOException {
         int start = buf.readerIndex();
-        PaletteEntryHashCache.Probe probe = PaletteEntryHashCache.probe(buf);
-        PaletteEntryHashCache.Entry cached = probe == null ? null : PaletteEntryHashCache.lookup(probe, buf);
+        int end = PaletteEntryHashCache.entryEnd(buf, start);
+        int slot = end < 0 ? -1 : PaletteEntryHashCache.slot(buf, start, end);
+        PaletteEntryHashCache.Entry cached = slot < 0 ? null : PaletteEntryHashCache.get(buf, start, end, slot);
         if (cached != null) {
-            return new int[]{cached.storedVersion(), cached.blockRuntimeId(), buf.readerIndex() - start};
+            buf.readerIndex(end);
+            return new int[]{cached.version(), cached.blockHash(), end - start};
         }
         int[] result = fullRead(buf);
-        if (probe != null) PaletteEntryHashCache.remember(probe, buf.readerIndex(), result[0], result[1]);
+        if (slot >= 0 && buf.readerIndex() == end) {
+            PaletteEntryHashCache.remember(buf, start, end, slot, result[0], result[1]);
+        }
         result[2] -= start;
         return result;
     }

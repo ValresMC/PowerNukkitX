@@ -1,4 +1,4 @@
-package jmh;
+package org.powernukkitx.level.format.palette;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -13,7 +13,6 @@ import org.cloudburstmc.nbt.NbtMap;
 import org.cloudburstmc.nbt.NbtMapBuilder;
 import org.cloudburstmc.nbt.NbtUtils;
 import org.openjdk.jmh.annotations.*;
-import org.powernukkitx.level.format.palette.PaletteEntryHashCache;
 import org.powernukkitx.utils.HashUtils;
 
 import java.io.ByteArrayOutputStream;
@@ -31,8 +30,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Reading the persistent palette of one section, before and after {@link PaletteEntryHashCache}:
- * {@code realWorld} repeats common states so the cache is warm, {@code allUnique} never repeats and
- * runs with the budget spent, so every read misses.
+ * {@code realWorld} repeats common states, while {@code allUnique} uses a different tag for each
+ * palette entry and exercises replacement when tags map to the same cache slot.
  * <p>
  * Run with {@code ./gradlew jmh -Pbenchmark="PaletteEntryHashCacheBenchmark -prof gc"}.
  */
@@ -88,13 +87,6 @@ public class PaletteEntryHashCacheBenchmark {
             sections[s] = buf;
             entryCounts[s] = count;
         }
-
-        if (workload.equals("allUnique")) {
-            // Fill the budget with unrelated entries so every read below misses.
-            for (int i = 0; PaletteEntryHashCache.usedBytes() + 512 < PaletteEntryHashCache.MAX_BYTES; i++) {
-                readAfter(Unpooled.wrappedBuffer(stored(all.get(i % all.size()).toBuilder().putInt("filler", i).build())));
-            }
-        }
     }
 
     @Benchmark
@@ -126,11 +118,13 @@ public class PaletteEntryHashCacheBenchmark {
 
     /** The head of addBlockPalette with the cache. */
     private static int readAfter(ByteBuf byteBuf) throws IOException {
-        byteBuf.markReaderIndex();
-        PaletteEntryHashCache.Probe cacheProbe = PaletteEntryHashCache.probe(byteBuf);
-        PaletteEntryHashCache.Entry cached = cacheProbe == null ? null : PaletteEntryHashCache.lookup(cacheProbe, byteBuf);
+        final int start = byteBuf.readerIndex();
+        final int end = PaletteEntryHashCache.entryEnd(byteBuf, start);
+        final int slot = end < 0 ? -1 : PaletteEntryHashCache.slot(byteBuf, start, end);
+        final PaletteEntryHashCache.Entry cached = slot < 0 ? null : PaletteEntryHashCache.get(byteBuf, start, end, slot);
         if (cached != null) {
-            return cached.storedVersion() ^ cached.blockRuntimeId();
+            byteBuf.readerIndex(end);
+            return cached.version() ^ cached.blockHash();
         }
         int storedVersion;
         int blockRuntimeId;
@@ -142,8 +136,8 @@ public class PaletteEntryHashCacheBenchmark {
             builder.remove("version");
             blockRuntimeId = HashUtils.fnv1a_32_nbt(builder.build());
         }
-        if (cacheProbe != null) {
-            PaletteEntryHashCache.remember(cacheProbe, byteBuf.readerIndex(), storedVersion, blockRuntimeId);
+        if (slot >= 0 && byteBuf.readerIndex() == end) {
+            PaletteEntryHashCache.remember(byteBuf, start, end, slot, storedVersion, blockRuntimeId);
         }
         return storedVersion ^ blockRuntimeId;
     }

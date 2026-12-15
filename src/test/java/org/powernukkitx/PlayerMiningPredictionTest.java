@@ -14,12 +14,14 @@ import org.powernukkitx.entity.data.warden.WardenWarningData;
 import org.powernukkitx.inventory.HumanInventory;
 import org.powernukkitx.item.Item;
 import org.powernukkitx.level.Level;
+import org.powernukkitx.level.Position;
 import org.powernukkitx.math.BlockFace;
 import org.powernukkitx.math.BlockVector3;
 import org.powernukkitx.math.Vector3;
 import org.powernukkitx.recipe.unlock.PlayerRecipeBook;
 
 import java.util.ArrayDeque;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -68,7 +70,7 @@ class PlayerMiningPredictionTest {
         doReturn(1).when(this.target).getFloorX();
         doReturn(this.level).when(this.target).getLevel();
         doReturn(this.position).when(this.target).asBlockVector3();
-        doReturn(this.position.add(0.5, 0.5, 0.5)).when(this.target).add(0.5, 0.5, 0.5);
+        doReturn(Position.fromObject(this.position.add(0.5, 0.5, 0.5), this.level)).when(this.target).add(0.5, 0.5, 0.5);
         doReturn(state).when(this.level).getBlockState(1, 0, 0, 0, false);
         doReturn(true).when(this.level).isChunkLoaded(0, 0);
         doReturn(this.target).when(this.level).getBlock(any(Vector3.class), eq(false));
@@ -284,6 +286,7 @@ class PlayerMiningPredictionTest {
     private Item preparePlayerTick() {
         HumanInventory inventory = mock(HumanInventory.class);
         Item hand = mock(Item.class);
+        this.player.dummyBossBars = Map.of();
         TestUtils.setField(EntityHumanType.class, this.player, "inventory", inventory);
         TestUtils.setField(Player.class, this.player, "clientMovements", new ArrayDeque<>());
         TestUtils.setField(Player.class, this.player, "recipeBook", mock(PlayerRecipeBook.class));

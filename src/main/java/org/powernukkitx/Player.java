@@ -142,7 +142,6 @@ import org.powernukkitx.item.ItemArrow;
 import org.powernukkitx.item.ItemID;
 import org.powernukkitx.item.ItemTool;
 import org.powernukkitx.item.StorageItem;
-import org.powernukkitx.item.customitem.ItemDataDriven;
 import org.powernukkitx.item.enchantment.Enchantment;
 import org.powernukkitx.lang.CommandOutputContainer;
 import org.powernukkitx.lang.LangCode;

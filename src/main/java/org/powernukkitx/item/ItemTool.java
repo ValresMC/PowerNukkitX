@@ -1,6 +1,7 @@
 package org.powernukkitx.item;
 
 import org.powernukkitx.item.definition.ItemDefinition;
+import org.powernukkitx.nbt.tag.ByteTag;
 import org.jetbrains.annotations.NotNull;
 
 import static org.powernukkitx.utils.Utils.dynamic;
@@ -115,10 +116,12 @@ public abstract class ItemTool extends Item {
         super(id, meta, count, name, definition);
     }
 
+    /**
+     * @return whether the item's {@code Unbreakable} tag contains a positive NBT byte
+     */
     @Override
     public boolean isUnbreakable() {
-        final Object tag = this.getNbtEntry("Unbreakable");
-        return tag instanceof Byte b && b > 0;
+        return this.getNbtEntry("Unbreakable") instanceof ByteTag tag && tag.data > 0;
     }
 
     @Override
