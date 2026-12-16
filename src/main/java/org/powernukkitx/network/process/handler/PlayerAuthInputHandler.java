@@ -46,6 +46,13 @@ public class PlayerAuthInputHandler implements PacketHandler<PlayerAuthInputPack
 
         handleBlockActionsAndItemStackRequest(packet, holder, server, player);
 
+        if (packet.getInputData().contains(PlayerAuthInputData.SWAP_OFFHAND)
+                && player.spawned && player.isAlive() && !player.isSpectator() && !player.isSleeping()
+                && !player.getInventory().swapHands()) {
+            player.getInventory().sendHeldItem(player);
+            player.getOffhandInventory().sendContents(player);
+        }
+
         if (packet.getInputData().contains(PlayerAuthInputData.START_SPRINTING)) {
             PlayerToggleSprintEvent event = new PlayerToggleSprintEvent(player, true);
             player.getServer().getPluginManager().callEvent(event);

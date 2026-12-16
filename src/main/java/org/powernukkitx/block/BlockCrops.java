@@ -33,8 +33,23 @@ public abstract class BlockCrops extends BlockFlowable {
         super(blockState, definition);
     }
 
+    /**
+     * Returns the light threshold used by this crop for natural growth.
+     *
+     * @return the minimum light level, or zero when light is optional
+     */
     public int getMinimumLightLevel() {
-        return MINIMUM_LIGHT_LEVEL;
+        return 0;
+    }
+
+    /**
+     * Checks the light at this crop's position when it has a positive growth threshold.
+     *
+     * @return whether the crop has enough light to grow
+     */
+    protected boolean hasEnoughLightForGrowth() {
+        int minimumLightLevel = getMinimumLightLevel();
+        return minimumLightLevel <= 0 || getLevel().getFullLight(this) >= minimumLightLevel;
     }
 
     public int getMaxGrowth() {
@@ -102,7 +117,7 @@ public abstract class BlockCrops extends BlockFlowable {
                 return Level.BLOCK_UPDATE_NORMAL;
             }
         } else if (type == Level.BLOCK_UPDATE_RANDOM) {
-            if (ThreadLocalRandom.current().nextInt(2) == 1 && getLevel().getFullLight(this) >= getMinimumLightLevel()) {
+            if (ThreadLocalRandom.current().nextInt(2) == 1 && hasEnoughLightForGrowth()) {
                 int growth = getGrowth();
                 if (growth < getMaxGrowth()) {
                     BlockCrops block = (BlockCrops) this.clone();

@@ -9,6 +9,7 @@ import org.powernukkitx.event.player.PlayerItemHeldEvent;
 import org.powernukkitx.item.Item;
 import org.powernukkitx.item.ItemArmor;
 import org.powernukkitx.item.ItemFilledMap;
+import org.powernukkitx.item.ItemID;
 import org.powernukkitx.item.customitem.ItemDataDriven;
 import org.powernukkitx.level.vibration.VibrationEvent;
 import org.powernukkitx.level.vibration.VibrationType;
@@ -31,6 +32,7 @@ import org.cloudburstmc.protocol.bedrock.packet.InventorySlotPacket;
 import org.cloudburstmc.protocol.bedrock.packet.MobArmorEquipmentPacket;
 import org.cloudburstmc.protocol.bedrock.packet.MobEquipmentPacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayerArmorDamagePacket;
+import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.Range;
 
 import java.util.ArrayList;
@@ -243,6 +245,78 @@ public class HumanInventory extends BaseInventory {
      */
     public boolean setItemInOffhand(Item item, boolean send) {
         return this.getHolder().getOffhandInventory().setItem(0, item, send);
+    }
+
+    /**
+     * Exchanges the selected hotbar stack with the offhand stack on the main server loop.
+     * Both inventory change events must accept the original exchange before either slot is written.
+     *
+     * @return whether the exchange was applied
+     */
+    @ApiStatus.Internal
+    public boolean swapHands() {
+        if (!(this.getHolder() instanceof Player player)) {
+            return false;
+        }
+
+        int slot = this.getHeldItemIndex();
+        HumanOffHandInventory offhand = player.getOffhandInventory();
+        Item mainItem = this.getItem(slot);
+        Item offhandItem = offhand.getItem(0);
+        if ((mainItem.isNull() && offhandItem.isNull()) || !canSwapIntoOffhand(mainItem)) {
+            return false;
+        }
+
+        EntityInventoryChangeEvent mainChange = new EntityInventoryChangeEvent(
+                player, mainItem.clone(), offhandItem.clone(), slot, this.getContainerEnumName(slot), slot);
+        EntityInventoryChangeEvent offhandChange = new EntityInventoryChangeEvent(
+                player, offhandItem.clone(), mainItem.clone(), 0, ContainerEnumName.OFFHAND_CONTAINER, -1);
+        var pluginManager = player.getServer().getPluginManager();
+        pluginManager.callEvent(mainChange);
+        if (mainChange.isCancelled() || !offhandItem.equalsExact(mainChange.getNewItem())) {
+            return false;
+        }
+        pluginManager.callEvent(offhandChange);
+        if (offhandChange.isCancelled() || !mainItem.equalsExact(offhandChange.getNewItem())
+                || slot != this.getHeldItemIndex() || !mainItem.equalsExact(this.getItemInternal(slot))
+                || !offhandItem.equalsExact(offhand.getItemInternal(0))) {
+            return false;
+        }
+
+        // Write both slots before inventory listeners or equipment updates can observe the swap.
+        writeHandSlot(this, slot, offhandItem);
+        writeHandSlot(offhand, 0, mainItem);
+        if (player.isUsingItem(mainItem.getId())) {
+            player.removeLastUseTick(mainItem.getId());
+        }
+        this.onSlotChange(slot, mainItem.clone(), true);
+        offhand.onSlotChange(0, offhandItem.clone(), true);
+        return true;
+    }
+
+    private static boolean canSwapIntoOffhand(Item item) {
+        if (item.isNull()) {
+            return true;
+        }
+        var component = item.getCustomItemComponent("minecraft:allow_off_hand");
+        if (component != null) {
+            return component.getBoolean("value");
+        }
+        return switch (item.getId()) {
+            case ItemID.ARROW, ItemID.FILLED_MAP, ItemID.FIREWORK_ROCKET, ItemID.NAUTILUS_SHELL,
+                 ItemID.SHIELD, ItemID.SPARKLER, ItemID.TOTEM_OF_UNDYING -> true;
+            default -> false;
+        };
+    }
+
+    private static void writeHandSlot(BaseInventory inventory, int slot, Item item) {
+        synchronized (inventory.slots) {
+            if (item.isNull()) {
+                inventory.slots.remove(slot);
+            } else {
+                inventory.slots.put(slot, item);
+            }
+        }
     }
 
     public void setHeldItemSlot(int slot) {
